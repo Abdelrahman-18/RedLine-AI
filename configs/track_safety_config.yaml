@@ -1,0 +1,55 @@
+camera_id: "platform_track_01"
+
+pose_tracker:
+  model_path: "weights/yolo26n-pose.pt"
+  device: 0
+  half: true
+  conf: 0.25
+  iou: 0.45
+  imgsz: 640
+  tracker: "botsort.yaml"
+  persist: true
+
+fall_classifier:
+  weights_path: "weights/stgcn_fallvision.pt"
+  device: 0
+  window_size: 30
+  min_frames_for_inference: 15
+  min_joint_conf: 0.15
+  savgol_window: 7
+  savgol_polyorder: 2
+
+track_polygon:
+  seg_model_path: "weights/yolo26n_railrakshak_seg.pt"
+  device: 0
+  half: true
+  conf: 0.35
+  fallback_conf: 0.25
+  imgsz: 640
+  track_class_ids: [0]           # Strictly railway track masks only
+  refresh_interval_sec: 60.0     # Cached static polygon, refreshed every 60s
+  warmup_frames: 5               # Union first N clear frames at startup on fixed CCTV
+  protect_person_refresh: true   # Defer periodic overwrite when a person is inside the track zone
+  min_mask_area_ratio: 0.0015    # Drop tiny noise blobs (< 0.15% of frame area)
+  max_corridor_width_ratio: 0.70 # Cap scanline corridor bridging width (< 70% frame width)
+  simplify_perimeter_ratio: 0.002 # cv2.approxPolyDP ratio * perimeter
+  simplify_epsilon_px: 4.0       # Fallback cv2.approxPolyDP epsilon
+  safety_margin_px: 10.0         # Shapely polygon.buffer(10.0) edge safety margin
+  fill_corridor_hull: true       # Bridge parallel rail contours into solid track-bed corridor
+  enable_scanline_bridging: true
+  enable_lower_rail_extrapolation: true
+  min_contour_area_px: 500.0
+  manual_polygon_path: null      # Optional manual calibration JSON override
+
+escalation:
+  tier1_fall_prob: 0.85
+  tier2_fall_prob: 0.55
+  intrusion_dwell_sec: 0.5
+  ankle_conf_threshold: 0.25
+  alert_cooldown_sec: 5.0
+  max_track_lost_sec: 3.0
+
+visualizer:
+  show_track_polygon: true
+  show_skeletons: true
+  show_hud: true

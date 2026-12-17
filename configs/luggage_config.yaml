@@ -1,0 +1,52 @@
+camera_id: "aboda_default"
+
+detector:
+  model_path: "yolo26m.pt"        # Swappable with yolo26s.pt, yolo11m.pt, yolov8m.pt, or TensorRT .engine
+  device: 0
+  half: true
+  conf: 0.30
+  iou: 0.45
+  imgsz: 640
+  target_classes: [0, 24, 26, 28] # person, backpack, handbag, suitcase
+
+tracker:
+  config: "botsort.yaml"          # Swappable with bytetrack.yaml
+  persist: true
+
+dual_bg_hybrid:
+  enable_dual_bg_hybrid: false    # Default OFF for clean zero-training baseline
+  fast_learning_rate: 0.01
+  slow_learning_rate: 0.00005     # Very slow adaptation so static objects persist >30s
+  history: 500
+  var_threshold: 25.0
+  min_area_px: 400
+  max_area_px: 45000
+  min_static_frames: 45
+  iou_dedup_threshold: 0.25
+  illumination_spike_ratio: 0.25  # Suppress & fast-adapt if >25% of pixels change at once
+  illumination_adapt_frames: 60   # ~2.0s fast adaptation window @ 30 FPS
+  person_overlap_threshold: 0.35  # Suppress static blobs overlapping active YOLO person boxes
+
+distance:
+  homography_path: null           # Optional per-camera JSON with 3x3 homography matrix
+  pixels_per_meter: 45.0          # Fallback scale factor for uncalibrated ABODA clips
+  scale_mode: "fixed"             # "fixed" or "person_height" (uses owner bbox height / person_height_m)
+  person_height_m: 1.70           # Assumed average standing person height in meters
+
+state_machine:
+  owner_bind_radius_m: 3.5        # Max ground-plane distance to bind a new bag to a person
+  owner_bind_confirm_sec: 0.0     # Minimum visible seconds before binding (0.0 = immediate when within radius)
+  max_drift_px: 15.0              # Rolling centroid displacement threshold for STATIC classification
+  static_confirm_sec: 2.0         # Seconds below max_drift_px before marking bag STATIC
+  owner_proximity_radius_m: 5.0   # 5.0m owner-proximity pause rule
+  abandon_threshold_sec: 30.0     # Unattended dwell time before TIER_2_ABANDONED_ALERT
+  occlusion_grace_sec: 5.0        # Retain static bag state/timer during temporary occlusion
+  reassoc_max_dist_px: 55.0       # Spatial re-association radius if tracker reassigns static bag ID
+  max_track_lost_sec: 10.0        # Expire non-static lost tracks after this interval
+  duplicate_alert_radius_px: 65.0 # Spatial radius suppressing duplicate alerts on fragmented IDs
+  duplicate_alert_cooldown_sec: 45.0 # Cooldown window for spatial duplicate-alert suppression
+
+visualizer:
+  show_person_boxes: true
+  show_tether_line: true
+  show_hud: true

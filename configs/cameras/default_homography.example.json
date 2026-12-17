@@ -1,0 +1,21 @@
+{
+  "camera_id": "platform_cam_01",
+  "description": "Example 3x3 perspective homography mapping pixel (x, y) to ground-plane meters (X_m, Y_m).",
+  "image_points": [
+    [120.0, 420.0],
+    [520.0, 420.0],
+    [460.0, 220.0],
+    [180.0, 220.0]
+  ],
+  "world_points_m": [
+    [0.0, 0.0],
+    [4.0, 0.0],
+    [4.0, 6.0],
+    [0.0, 6.0]
+  ],
+  "matrix": [
+    [0.01, 0.0, -1.2],
+    [0.0, -0.03, 12.6],
+    [0.0, 0.0, 1.0]
+  ]
+}

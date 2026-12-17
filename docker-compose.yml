@@ -1,0 +1,35 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: transitguard-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - ./data/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg17
+    container_name: transitguard-timescaledb
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-transitguard}
+      POSTGRES_USER: ${POSTGRES_USER:-transitguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-transitguard_dev}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./data/timescaledb:/var/lib/postgresql/data
+      - ./infra/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-transitguard} -d ${POSTGRES_DB:-transitguard}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    restart: unless-stopped

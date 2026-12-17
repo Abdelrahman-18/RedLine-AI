@@ -1,0 +1,46 @@
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Model weights & compiled engines
+*.pt
+*.pth
+*.onnx
+*.engine
+*.plan
+
+# Media, archives & CSV datasets
+*.mp4
+*.avi
+*.mkv
+*.zip
+*.rar
+*.csv
+
+# Generated outputs & logs
+outputs/
+*.log
+
+# Caches, temp, volumes, datasets, training runs, and local weights
+.cache/
+.tmp/
+data/
+datasets/
+ABODA-master/
+FallVision/
+runs/
+weights/
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
