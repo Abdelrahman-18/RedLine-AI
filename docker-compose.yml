@@ -1,7 +1,7 @@
 services:
   redis:
     image: redis:7-alpine
-    container_name: transitguard-redis
+    container_name: redline-redis
     command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "6379:6379"
@@ -16,11 +16,11 @@ services:
 
   timescaledb:
     image: timescale/timescaledb:latest-pg17
-    container_name: transitguard-timescaledb
+    container_name: redline-timescaledb
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-transitguard}
-      POSTGRES_USER: ${POSTGRES_USER:-transitguard}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-transitguard_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-redline}
+      POSTGRES_USER: ${POSTGRES_USER:-redline}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-redline_dev}
       PGDATA: /var/lib/postgresql/data/pgdata
     ports:
       - "5432:5432"
@@ -28,7 +28,7 @@ services:
       - ./data/timescaledb:/var/lib/postgresql/data
       - ./infra/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-transitguard} -d ${POSTGRES_DB:-transitguard}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-redline} -d ${POSTGRES_DB:-redline}"]
       interval: 5s
       timeout: 5s
       retries: 15

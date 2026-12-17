@@ -1,4 +1,4 @@
-# TransitGuard AI — UI/UX Design Workspace
+# RedLine AI — UI/UX Design Workspace
 
 This folder is owned by the UI/UX designer for specs, wireframes, exported screenshots, and design token references.
 

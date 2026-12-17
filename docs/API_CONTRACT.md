@@ -1,4 +1,4 @@
-# TransitGuard AI — Backend API & WebSocket Contract
+# RedLine AI — Backend API & WebSocket Contract
 
 Base HTTP URL: `http://localhost:8000`  
 Interactive Swagger Docs: `http://localhost:8000/docs`  

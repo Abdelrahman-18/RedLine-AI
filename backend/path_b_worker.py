@@ -14,7 +14,7 @@ from backend.config import Settings, get_settings
 from backend.constants import PATH_B_QUEUE_KEY
 from backend.db import batch_insert_path_b
 
-logger = logging.getLogger("transitguard.path_b")
+logger = logging.getLogger("redline.path_b")
 
 
 class PathBWorker:

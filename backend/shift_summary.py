@@ -13,7 +13,7 @@ import httpx
 from backend.config import Settings
 from backend.db import insert_shift_summary, query_analytics_summary, query_events
 
-logger = logging.getLogger("transitguard.shift_summary")
+logger = logging.getLogger("redline.shift_summary")
 
 
 def _build_deterministic_markdown(
@@ -33,7 +33,7 @@ def _build_deterministic_markdown(
     sla_status = "PASS (< 500 ms hard SLA)" if p95_lat < 500.0 else "ATTENTION (> 500 ms P95)"
 
     lines = [
-        "# TransitGuard AI — Station Shift Safety Report",
+        "# RedLine AI — Station Shift Safety Report",
         "",
         f"- **Reporting Window:** {shift_start.strftime('%Y-%m-%d %H:%M UTC')} to {shift_end.strftime('%Y-%m-%d %H:%M UTC')} ({stats.get('window_hours', 8)}h)",
         f"- **Path A Latency Health:** Mean `{mean_lat:.2f} ms` | P95 `{p95_lat:.2f} ms` — **{sla_status}**",

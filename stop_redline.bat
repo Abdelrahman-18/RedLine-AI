@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ============================================================
-echo   TransitGuard AI - Graceful Shutdown
+echo   RedLine AI - Graceful Shutdown
 echo ============================================================
 echo.
 
@@ -22,7 +22,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [OK] TransitGuard AI containers stopped cleanly (volumes preserved).
+echo [OK] RedLine AI containers stopped cleanly (volumes preserved).
 echo If Uvicorn is still running in another window, press Ctrl+C there to close it.
 echo.
 pause

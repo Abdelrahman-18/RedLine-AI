@@ -22,16 +22,16 @@ from vision_engine.luggage.schemas import AbandonedLuggageEvent, LuggagePipeline
 from vision_engine.track_safety.pipeline import TrackSafetyPipeline
 from vision_engine.track_safety.schemas import TrackIntrusionEvent, TrackSafetyConfig
 
-logger = logging.getLogger("transitguard.unified_runner")
+logger = logging.getLogger("redline.unified_runner")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ALERTS_CHANNEL = "transitguard:alerts"
-TELEMETRY_CHANNEL = "transitguard:telemetry"
-PATH_B_QUEUE_KEY = "transitguard:path_b_queue"
+ALERTS_CHANNEL = "redline:alerts"
+TELEMETRY_CHANNEL = "redline:telemetry"
+PATH_B_QUEUE_KEY = "redline:path_b_queue"
 
 
 def interlock_key(camera_id: str) -> str:
-    return f"transitguard:interlock:{camera_id}"
+    return f"redline:interlock:{camera_id}"
 
 
 def get_gpu_stats() -> dict[str, Any]:

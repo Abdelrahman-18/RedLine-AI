@@ -1,4 +1,4 @@
-# TransitGuard AI — Team Workflow & 5-Minute No-GPU Setup
+# RedLine AI — Team Workflow & 5-Minute No-GPU Setup
 
 ## 1. Monorepo Folder Ownership
 
@@ -34,8 +34,8 @@ You do **not** need an NVIDIA GPU, PyTorch, CUDA, datasets, or model weights.
 
 ### Step 1: Clone & Create `.env`
 ```bash
-git clone <YOUR_GITHUB_REPO_URL>
-cd TransitGuard-AI
+git clone https://github.com/Abdelrahman-18/RedLine-AI.git
+cd RedLine-AI
 cp .env.example .env
 ```
 Open `.env` and set:

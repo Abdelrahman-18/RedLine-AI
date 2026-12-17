@@ -5,13 +5,13 @@ from __future__ import annotations
 import importlib.util
 from typing import Any
 
-ALERTS_CHANNEL = "transitguard:alerts"
-TELEMETRY_CHANNEL = "transitguard:telemetry"
-PATH_B_QUEUE_KEY = "transitguard:path_b_queue"
+ALERTS_CHANNEL = "redline:alerts"
+TELEMETRY_CHANNEL = "redline:telemetry"
+PATH_B_QUEUE_KEY = "redline:path_b_queue"
 
 
 def interlock_key(camera_id: str) -> str:
-    return f"transitguard:interlock:{camera_id}"
+    return f"redline:interlock:{camera_id}"
 
 
 def is_gpu_vision_available() -> bool:

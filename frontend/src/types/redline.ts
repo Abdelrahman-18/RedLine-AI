@@ -1,5 +1,5 @@
 /**
- * Shared TypeScript types matching TransitGuard AI Stage 3 FastAPI & WebSocket schemas.
+ * Shared TypeScript types matching RedLine AI Stage 3 FastAPI & WebSocket schemas.
  */
 
 export type EventType =

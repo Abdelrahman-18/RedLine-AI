@@ -317,7 +317,7 @@ def write_reports(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Evaluate TransitGuard AI Abandoned Luggage pipeline on held-out ABODA videos."
+        description="Evaluate RedLine AI Abandoned Luggage pipeline on held-out ABODA videos."
     )
     parser.add_argument(
         "--config",

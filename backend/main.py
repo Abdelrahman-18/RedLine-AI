@@ -42,7 +42,7 @@ from backend.mock_runner import MockCameraRunner, emit_mock_event
 from backend.path_b_worker import PathBWorker
 from backend.shift_summary import generate_shift_summary
 
-logger = logging.getLogger("transitguard.api")
+logger = logging.getLogger("redline.api")
 
 
 class CameraStartRequest(BaseModel):
@@ -290,7 +290,7 @@ async def lifespan(app: FastAPI):
 
 settings = get_settings()
 app = FastAPI(
-    title="TransitGuard AI — Dual-Path Operations Backend",
+    title="RedLine AI — Dual-Path Operations Backend",
     version="0.3.0",
     lifespan=lifespan,
 )

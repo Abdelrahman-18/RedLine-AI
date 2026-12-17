@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ============================================================
-echo   TransitGuard AI - No-GPU Mock Mode Launcher (Team Dev)
+echo   RedLine AI - No-GPU Mock Mode Launcher (Team Dev)
 echo ============================================================
 echo.
 
@@ -49,7 +49,7 @@ echo.
 echo   Swagger UI : http://localhost:8000/docs
 echo   Health     : http://localhost:8000/api/v1/health
 echo   Mode       : MOCK_MODE=true (Synthetic 15 FPS MJPEG + Alerts)
-echo   Press Ctrl+C to stop Uvicorn, or run stop_transitguard.bat.
+echo   Press Ctrl+C to stop Uvicorn, or run stop_redline.bat.
 echo.
 
 "%~dp0.venv\Scripts\python.exe" -m uvicorn backend.main:app --host 0.0.0.0 --port 8000

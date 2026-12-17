@@ -23,7 +23,7 @@ from backend.constants import (
     interlock_key,
 )
 
-logger = logging.getLogger("transitguard.mock_runner")
+logger = logging.getLogger("redline.mock_runner")
 
 DEFAULT_TRACK_POLYGON: list[list[float]] = [
     [450.0, 175.0],

@@ -1,4 +1,4 @@
-"""Configuration loader for TransitGuard AI Stage 3 backend."""
+"""Configuration loader for RedLine AI Stage 3 backend."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def get_settings() -> Settings:
         repo_root=REPO_ROOT,
         database_url=os.getenv(
             "DATABASE_URL",
-            "postgresql://transitguard:transitguard_dev@127.0.0.1:5432/transitguard",
+            "postgresql://redline:redline_dev@127.0.0.1:5432/redline",
         ),
         redis_url=os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0"),
         mock_mode=mock_raw in {"1", "true", "yes", "on"},
