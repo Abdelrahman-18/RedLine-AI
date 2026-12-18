@@ -4,7 +4,7 @@
 
 | Folder / Files | Owner | Notes |
 | :--- | :--- | :--- |
-| `vision_engine/`, `configs/`, `scripts/eval_*`, `scripts/train_*` | **AI Lead** | Local GPU Path A CV pipelines (YOLO26, BoT-SORT, ST-GCN, Shapely) |
+| `vision_engine/`, `configs/`, `scripts/eval_*`, `scripts/train_*` | **AI team** | Local GPU Path A CV pipelines (YOLO26, BoT-SORT, ST-GCN, Shapely) |
 | `backend/`, `infra/`, `docker-compose.yml` | **Backend Team (3 Devs)** | FastAPI REST/MJPEG/WebSockets, Path B worker, TimescaleDB, `MockCameraRunner` |
 | `frontend/` | **Frontend Team (2 Devs)** | React + TypeScript + Vite Station Operations Center UI |
 | `docs/design/` | **UI/UX Designer** | Figma links, screen specs, severity & status design tokens |
