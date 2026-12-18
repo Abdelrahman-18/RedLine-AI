@@ -18,7 +18,7 @@
 
 | Directory | Purpose | Owner |
 | :--- | :--- | :--- |
-| `vision_engine/` | Path A GPU computer vision modules (`luggage/`, `track_safety/`, `unified_runner.py`) | AI Lead |
+| `vision_engine/` | Path A GPU computer vision modules (`luggage/`, `track_safety/`, `unified_runner.py`) | AI team |
 | `backend/` | FastAPI REST/WebSocket/MJPEG server, `MockCameraRunner`, `PathBWorker` | Backend Team |
 | `infra/` & `docker-compose.yml` | Redis + TimescaleDB PG17 containers & SQL schema | Backend Team |
 | `frontend/` | React + TypeScript + Vite Station Operations Center UI | Frontend Team |
