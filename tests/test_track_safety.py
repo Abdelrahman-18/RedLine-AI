@@ -259,6 +259,7 @@ def test_intrusion_engine_tier1_tier2_safe_and_ankle_fallback(tmp_path: Path) ->
         alert_cooldown_sec=5.0,
         breach_confirm_frames=0,
         include_bbox_bottom_backup=False,
+        enable_cropped_leg_footprint=False,
         enable_hybrid_fall=False,
     )
     engine = TrackIntrusionEngine(fall_cfg, esc_cfg, predictor=mock_pred, camera_id="cam_t1")
@@ -603,9 +604,12 @@ def test_ankle_occluded_bottom_center_and_fast_trajectory_breach() -> None:
             keypoints=kps,
         )
 
-    # Frame 0: person 1 outside left (x=100) with occluded (0,0) ankles -> bottom-center fallback
+    # Frame 0: person 1 outside left (x=100) with occluded (0,0) ankles -> 3-pt bottom + 2 knees
     snaps0, evs0, _, _ = engine.update([_det(1, 100.0, 400.0, zero_ankles=True)], poly_mgr, timestamp=0.0)
-    assert snaps0[0].foot_points == [(100.0, 400.0)]
+    assert (87.5, 400.0) in snaps0[0].foot_points
+    assert (100.0, 400.0) in snaps0[0].foot_points
+    assert (112.5, 400.0) in snaps0[0].foot_points
+    assert len(snaps0[0].foot_points) == 5
     assert snaps0[0].safety_state == "SAFE"
     assert evs0 == []
 
@@ -755,3 +759,94 @@ def test_hybrid_fall_detection_real_fall_vs_brief_bend() -> None:
     assert track_fall_ev is not None
     assert track_fall_ev.tier == 1
     assert track_fall_ev.trigger_interlock is True
+
+
+def test_cropped_leg_three_point_footprint_narrow_redline_and_label_clamp() -> None:
+    """Cropped legs catch narrow RedLine crossings via 3-pt edge/knees; top pill stays clamped."""
+    from vision_engine.track_safety.schemas import TrackVisualizerConfig
+    from vision_engine.track_safety.visualizer import TrackSafetyVisualizer
+
+    # Narrow 6px vertical RedLine strip at x=[192..198]
+    poly_mgr = TrackPolygonManager(
+        TrackPolygonConfig(safety_margin_px=0.0, caution_margin_px=0.0),
+        seg_model=object(),
+    )
+    poly_mgr.set_manual_polygon(
+        [[192, 100], [198, 100], [198, 460], [192, 460]],
+        safety_margin_px=0.0,
+        normalized=False,
+    )
+
+    mock_pred = MagicMock()
+    mock_pred.predict_batch.return_value = ([0.05], 0.5)
+    engine = TrackIntrusionEngine(
+        FallClassifierConfig(window_size=15, min_frames_for_inference=10),
+        EscalationConfig(
+            breach_confirm_frames=1,
+            breach_deep_px=20.0,
+            enable_cropped_leg_footprint=True,
+            enable_hybrid_fall=True,
+        ),
+        predictor=mock_pred,
+        camera_id="cam_cropped",
+    )
+
+    # 1. Center x=210 is OUTSIDE [192..198], p_left=185, p_mid=210 -> bottom-edge LineString crosses!
+    sk_no_legs = _make_standing_skeleton(210.0, 400.0, conf=0.9)
+    for j in (13, 14, 15, 16):
+        sk_no_legs[j] = (0.0, 0.0, 0.0)
+    kps_no_legs = [(float(sk_no_legs[j, 0]), float(sk_no_legs[j, 1]), float(sk_no_legs[j, 2])) for j in range(17)]
+    det_edge = PoseDetection(
+        track_id=1,
+        confidence=0.9,
+        bbox=(160.0, 100.0, 260.0, 400.0),
+        keypoints=kps_no_legs,
+    )
+    snaps_e, evs_e, _, _ = engine.update([det_edge], poly_mgr, timestamp=0.0)
+    assert snaps_e[0].in_track_zone is True
+    assert snaps_e[0].safety_state == "TRACK_INTRUSION"
+    assert len(evs_e) == 1
+
+    # 2. Missing ankles, bottom edge completely outside (x=[240..300]), but visible knee (kpt 13) inside [192..198]
+    sk_knee = _make_standing_skeleton(270.0, 400.0, conf=0.9)
+    sk_knee[15] = (0.0, 0.0, 0.0)
+    sk_knee[16] = (0.0, 0.0, 0.0)
+    sk_knee[13] = (195.0, 320.0, 0.9)
+    kps_knee = [(float(sk_knee[j, 0]), float(sk_knee[j, 1]), float(sk_knee[j, 2])) for j in range(17)]
+    det_knee = PoseDetection(
+        track_id=2,
+        confidence=0.9,
+        bbox=(240.0, 100.0, 300.0, 400.0),
+        keypoints=kps_knee,
+    )
+    snaps_k, evs_k, _, _ = engine.update([det_knee], poly_mgr, timestamp=0.1)
+    assert snaps_k[0].in_track_zone is True
+    assert snaps_k[0].safety_state == "TRACK_INTRUSION"
+    assert any(ev.person_id == 2 for ev in evs_k)
+
+    # 3. Label clamp check: bbox touches y1=0 -> pill stays completely inside frame (no top clip)
+    vis = TrackSafetyVisualizer(TrackVisualizerConfig(show_hud=False, show_track_polygon=False))
+    top_det = PoseDetection(
+        track_id=3,
+        confidence=0.9,
+        bbox=(50.0, 0.0, 150.0, 200.0),
+        keypoints=kps_no_legs,
+    )
+    snaps_top, _, _, _ = engine.update([top_det], poly_mgr, timestamp=0.2)
+    frame = np.zeros((300, 400, 3), dtype=np.uint8)
+    out = vis.draw(
+        frame=frame,
+        track_polygon=None,
+        snapshots=snaps_top,
+        camera_id="cam_clamp",
+        grab_ms=0.0,
+        pose_ms=0.0,
+        seg_ms=0.0,
+        stgcn_ms=0.0,
+        shapely_ms=0.0,
+        total_path_a_ms=10.0,
+    )
+    # Green pill rectangle must be drawn inside top rows (y in [0..25]) near x=50..160
+    pill_region = out[0:26, 48:200]
+    assert int(np.count_nonzero(pill_region[:, :, 1] > 180)) > 100
+

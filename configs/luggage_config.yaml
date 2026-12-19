@@ -37,6 +37,7 @@ dual_bg_hybrid:
   shadow_min_edge_ratio: 0.04
   ghost_filter_enabled: true      # Reject removed-object ghosts (when Frame-0 people/vehicles leave)
   ghost_min_curr_edge_ratio: 0.85
+  osd_border_margin_frac: 0.05    # Ignore burned-in OSD timestamp/fps blobs in top/bottom 5% border
   monitored_roi_polygon: null     # Optional platform/concourse ROI polygon (normalized [0..1] or pixel coords)
   exclusion_polygons: []          # Optional exclusion zones (tracks, benches, escalators, kiosks)
   roi_ref_size: null
@@ -57,6 +58,7 @@ state_machine:
   max_drift_px: 15.0              # Rolling centroid displacement threshold for STATIC classification
   static_confirm_sec: 2.0         # Seconds below max_drift_px before marking bag STATIC
   owner_proximity_radius_m: 5.0   # 5.0m owner-proximity pause rule
+  unowned_attend_radius_m: 2.0    # Pause unowned (O:UNK) static bag if any person is within 2.0m
   abandon_threshold_sec: 30.0     # Unattended dwell time before TIER_2_ABANDONED_ALERT
   occlusion_grace_sec: 12.0       # Retain static bag state/timer during crowd occlusion
   reassoc_max_dist_px: 55.0       # Spatial re-association radius if tracker reassigns static bag ID

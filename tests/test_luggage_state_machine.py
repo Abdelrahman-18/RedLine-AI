@@ -780,5 +780,78 @@ def test_appearance_aware_reassociation_rejects_different_color_bag() -> None:
     assert red_snap.dwell_sec == pytest.approx(4.0)
 
 
+def test_unowned_static_bag_pauses_when_person_within_2m() -> None:
+    """Unowned (O:UNK) static bag stays STATIC_ATTENDED while any person is within 2.0m."""
+    cfg = StateMachineConfig(
+        owner_bind_radius_m=3.5,
+        static_confirm_sec=1.0,
+        owner_proximity_radius_m=5.0,
+        unowned_attend_radius_m=2.0,
+        abandon_threshold_sec=5.0,
+        occlusion_grace_sec=10.0,
+    )
+    est = DistanceEstimator(pixels_per_meter=50.0, scale_mode="fixed")
+    sm = LuggageStateMachine(config=cfg, distance_estimator=est, camera_id="test_unowned_guard")
+
+    # t=0..1: Bag appears alone -> locked as static with owner_id=None (O:UNK)
+    for t in [0.0, 1.0]:
+        snaps, events = sm.update([_bag(10, 100.0)], timestamp=t)
+        assert not events
+    assert snaps[0].owner_id is None
+    assert snaps[0].state == BagState.MOVING or snaps[0].state == BagState.UNATTENDED_COUNTDOWN
+
+    # t=2..8: A commuter stands 1.0m away (50px / 50px/m = 1.0m <= 2.0m) -> timer paused, NO alert!
+    for t in range(2, 9):
+        snaps, events = sm.update([_bag(10, 100.0), _person(5, 150.0)], timestamp=float(t))
+        assert not events
+        assert snaps[0].state == BagState.STATIC_ATTENDED
+        assert snaps[0].dwell_sec == pytest.approx(0.0)
+
+    # t=9..10: Bag temporarily occluded while commuter is still 1.0m away -> stays STATIC_ATTENDED!
+    for t in [9.0, 10.0]:
+        snaps, events = sm.update([_person(5, 150.0)], timestamp=t, bg_diff_fn=lambda _b: 0.20)
+        assert not events
+        assert snaps[0].state == BagState.STATIC_ATTENDED
+        assert snaps[0].dwell_sec == pytest.approx(0.0)
+
+    # t=11..16: Commuter walks away (x=300 -> 4.0m > 2.0m unowned guard) -> counts down and alerts!
+    all_events: list[AbandonedLuggageEvent] = []
+    for t in range(11, 17):
+        snaps, events = sm.update([_bag(10, 100.0), _person(5, 300.0)], timestamp=float(t))
+        all_events.extend(events)
+    assert len(all_events) == 1
+    assert snaps[0].state == BagState.TIER_2_ABANDONED_ALERT
+
+
+def test_dual_bg_ignores_osd_border_text_blobs() -> None:
+    """Dual-BG drops static high-contrast blobs inside top/bottom 5% OSD border strips."""
+    cfg = DualBGConfig(
+        fast_learning_rate=0.15,
+        slow_learning_rate=0.01,
+        min_static_frames=3,
+        min_area_px=120,
+        osd_border_margin_frac=0.05,  # On 240px height, top/bottom 12px margin
+    )
+    dual_bg = DualRateBackgroundSubtractor(cfg)
+    bg = np.full((240, 320, 3), 180, dtype=np.uint8)
+    for _ in range(15):
+        assert dual_bg.update(bg, []) == []
+
+    # Static OSD-like bright strip inside top 5% (y=0..10) + valid floor package (y=120..160)
+    scene = bg.copy()
+    scene[0:10, 5:65] = (20, 20, 240)       # top OSD strip (must be ignored)
+    scene[230:240, 5:65] = (20, 20, 240)    # bottom OSD strip (must be ignored)
+    scene[120:160, 140:180] = (170, 80, 40) # valid floor package (must be detected)
+
+    dets: list[Detection] = []
+    for _ in range(15):
+        dets = dual_bg.update(scene, [])
+    assert len(dets) == 1
+    cx, cy = dets[0].centroid
+    assert 120.0 <= cy <= 160.0
+    assert 140.0 <= cx <= 180.0
+
+
+
 
 

@@ -66,6 +66,8 @@ LEFT_SHOULDER_IDX: int = 5
 RIGHT_SHOULDER_IDX: int = 6
 LEFT_HIP_IDX: int = 11
 RIGHT_HIP_IDX: int = 12
+LEFT_KNEE_IDX: int = 13
+RIGHT_KNEE_IDX: int = 14
 LEFT_ANKLE_IDX: int = 15
 RIGHT_ANKLE_IDX: int = 16
 
@@ -197,6 +199,7 @@ class EscalationConfig(BaseModel):
     breach_clear_frames: int = Field(default=5, ge=1)
     include_bbox_bottom_backup: bool = True
     bottom_backup_inset_ratio: float = Field(default=0.03, ge=0.0, le=0.25)
+    enable_cropped_leg_footprint: bool = True
 
     # Part 3: Hybrid biomechanical + ST-GCN fall fusion
     enable_hybrid_fall: bool = True

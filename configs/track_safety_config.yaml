@@ -57,6 +57,7 @@ escalation:
   breach_clear_frames: 5
   include_bbox_bottom_backup: true
   bottom_backup_inset_ratio: 0.03
+  enable_cropped_leg_footprint: true
   # Hybrid biomechanical + ST-GCN fall fusion
   enable_hybrid_fall: true
   kp_ema_alpha: 0.45

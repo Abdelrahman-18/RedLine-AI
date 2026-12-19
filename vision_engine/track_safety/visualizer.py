@@ -40,8 +40,10 @@ def _draw_label(
     (tw, th), baseline = cv2.getTextSize(text, font, font_scale, 1)
     x, y = org
     x = max(2, min(x, max(2, img.shape[1] - tw - 10)))
-    y = max(th + baseline + 6, y)
-    cv2.rectangle(img, (x, y - th - baseline - 5), (x + tw + 8, y + 1), bg_color, -1)
+    y = max(24, th + baseline + 6, y)
+    y = min(y, max(24, img.shape[0] - 2))
+    rect_top = max(0, y - th - baseline - 5)
+    cv2.rectangle(img, (x, rect_top), (x + tw + 8, y + 1), bg_color, -1)
     cv2.putText(img, text, (x + 4, y - baseline - 2), font, font_scale, text_color, 1, cv2.LINE_AA)
 
 
@@ -190,7 +192,7 @@ class TrackSafetyVisualizer:
             _draw_label(
                 canvas,
                 f"ID:{snap.person_id} | {display_state}",
-                (x1, y1 - 2),
+                (x1, max(24, y1 - 2)),
                 color,
                 text_color=text_color,
                 font_scale=0.50,

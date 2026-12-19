@@ -14,10 +14,12 @@ from vision_engine.track_safety.fall_stgcn import FallSTGCNPredictor
 from vision_engine.track_safety.schemas import (
     LEFT_ANKLE_IDX,
     LEFT_HIP_IDX,
+    LEFT_KNEE_IDX,
     LEFT_SHOULDER_IDX,
     NOSE_IDX,
     RIGHT_ANKLE_IDX,
     RIGHT_HIP_IDX,
+    RIGHT_KNEE_IDX,
     RIGHT_SHOULDER_IDX,
     AlertTier,
     EscalationConfig,
@@ -131,14 +133,19 @@ class TrackIntrusionEngine:
                     cleaned[j] = (bcx, bcy, 0.0)
         return cleaned
 
-    def _extract_foot_points(
+    def _extract_footprint(
         self,
         det: PoseDetection,
-    ) -> list[tuple[float, float]]:
-        """Extract raw current-frame ankle points (15, 16) plus bbox bottom-center fallback/backup.
+    ) -> tuple[
+        list[tuple[float, float]],
+        Optional[tuple[tuple[float, float], tuple[float, float]]],
+    ]:
+        """Extract raw ground-contact points and optional bottom-edge segment for cropped legs.
 
-        Using raw observed ankle coordinates (rather than EMA-lagged coordinates) ensures fast
-        runners/jumpers never have their tested foot-contact dot lag behind the RedLine edge.
+        When at least one ankle (15, 16) is confident, tests raw ankle coordinates plus optional
+        inset bottom-center backup. When both ankles are missing/low-confidence and
+        ``enable_cropped_leg_footprint`` is enabled, tests a 3-point bottom edge
+        (25%, 50%, 75% width), its horizontal LineString segment, and any visible knees (13, 14).
         """
         thresh = self.escalation_config.ankle_conf_threshold
         pts: list[tuple[float, float]] = []
@@ -148,13 +155,35 @@ class TrackIntrusionEngine:
                 pts.append((float(rx), float(ry)))
 
         x1, y1, x2, y2 = det.bbox
+        bbox_w = max(0.0, float(x2 - x1))
         bbox_cx = float((x1 + x2) * 0.5)
         bbox_h = max(0.0, float(y2 - y1))
+        bottom_edge_seg: Optional[tuple[tuple[float, float], tuple[float, float]]] = None
+
         if not pts:
-            pts.append((bbox_cx, float(y2)))
+            if self.escalation_config.enable_cropped_leg_footprint:
+                p_left = (float(x1 + 0.25 * bbox_w), float(y2))
+                p_mid = (bbox_cx, float(y2))
+                p_right = (float(x1 + 0.75 * bbox_w), float(y2))
+                pts = [p_left, p_mid, p_right]
+                for idx in (LEFT_KNEE_IDX, RIGHT_KNEE_IDX):
+                    kx, ky, kc = det.keypoints[idx]
+                    if self._is_valid_xyc(kx, ky, kc, thresh):
+                        pts.append((float(kx), float(ky)))
+                bottom_edge_seg = (p_left, p_right)
+            else:
+                pts.append((bbox_cx, float(y2)))
         elif self.escalation_config.include_bbox_bottom_backup:
             inset = bbox_h * self.escalation_config.bottom_backup_inset_ratio
             pts.append((bbox_cx, float(y2 - inset)))
+        return pts, bottom_edge_seg
+
+    def _extract_foot_points(
+        self,
+        det: PoseDetection,
+    ) -> list[tuple[float, float]]:
+        """Return raw ground-contact test points (backward-compatible helper)."""
+        pts, _ = self._extract_footprint(det)
         return pts
 
     def _compute_biomechanics(
@@ -301,15 +330,30 @@ class TrackIntrusionEngine:
             st = self._states[pid]
             clean_kpts = cleaned_by_pid[pid]
             fall_prob = fall_probs.get(pid, 0.0)
-            foot_pts = self._extract_foot_points(det)
-            foot_anchor = (
-                sum(p[0] for p in foot_pts) / len(foot_pts),
-                sum(p[1] for p in foot_pts) / len(foot_pts),
-            )
+            foot_pts, bottom_edge_seg = self._extract_footprint(det)
+            if bottom_edge_seg is not None:
+                # Keep trajectory anchor on the bottom edge so visible knees don't pull it upward.
+                foot_anchor = (
+                    0.5 * (bottom_edge_seg[0][0] + bottom_edge_seg[1][0]),
+                    0.5 * (bottom_edge_seg[0][1] + bottom_edge_seg[1][1]),
+                )
+            else:
+                foot_anchor = (
+                    sum(p[0] for p in foot_pts) / len(foot_pts),
+                    sum(p[1] for p in foot_pts) / len(foot_pts),
+                )
 
-            point_hit = any(
-                polygon_mgr.intersects_point(fx, fy, frame_shape=frame_shape)
-                for fx, fy in foot_pts
+            edge_hit = (bottom_edge_seg is not None) and polygon_mgr.intersects_segment(
+                bottom_edge_seg[0],
+                bottom_edge_seg[1],
+                frame_shape=frame_shape,
+            )
+            point_hit = (
+                any(
+                    polygon_mgr.intersects_point(fx, fy, frame_shape=frame_shape)
+                    for fx, fy in foot_pts
+                )
+                or edge_hit
             )
             # Only treat trajectory intersection as a fast-crossing breach when jumping
             # from outside to outside (not on an exit frame from inside -> outside).

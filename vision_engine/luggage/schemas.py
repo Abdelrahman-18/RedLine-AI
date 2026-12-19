@@ -176,6 +176,7 @@ class DualBGConfig(BaseModel):
     shadow_min_edge_ratio: float = Field(default=0.04, ge=0.0, le=1.0)
     ghost_filter_enabled: bool = True
     ghost_min_curr_edge_ratio: float = Field(default=0.85, ge=0.0)
+    osd_border_margin_frac: float = Field(default=0.05, ge=0.0, le=0.25)
     monitored_roi_polygon: Optional[list[list[float]]] = None
     exclusion_polygons: list[list[list[float]]] = Field(default_factory=list)
     roi_ref_size: Optional[tuple[int, int]] = None
@@ -198,6 +199,7 @@ class StateMachineConfig(BaseModel):
     max_drift_px: float = Field(default=15.0, ge=0.0)
     static_confirm_sec: float = Field(default=2.0, ge=0.0)
     owner_proximity_radius_m: float = Field(default=5.0, gt=0.0)
+    unowned_attend_radius_m: float = Field(default=2.0, ge=0.0)
     abandon_threshold_sec: float = Field(default=30.0, gt=0.0)
     occlusion_grace_sec: float = Field(default=12.0, ge=0.0)
     reassoc_max_dist_px: float = Field(default=55.0, ge=0.0)

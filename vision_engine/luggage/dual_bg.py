@@ -404,9 +404,19 @@ class DualRateBackgroundSubtractor:
             if aspect > 4.0 or aspect < 0.25:
                 continue
             bbox = (float(x), float(y), float(x + bw), float(y + bh))
+            centroid = (x + bw * 0.5, y + bh * 0.5)
+            # Exclude burned-in OSD timestamp/fps blobs inside the top/bottom border strip.
+            if self.config.osd_border_margin_frac > 0.0:
+                margin_y = float(h) * self.config.osd_border_margin_frac
+                if (
+                    centroid[1] < margin_y
+                    or centroid[1] > (h - margin_y)
+                    or (y + bh) <= margin_y
+                    or y >= (h - margin_y)
+                ):
+                    continue
             if self._is_shadow_or_removed_ghost(frame, bg_img, bbox):
                 continue
-            centroid = (x + bw * 0.5, y + bh * 0.5)
             candidates.append((bbox, centroid))
 
         matched_ids: set[int] = set()

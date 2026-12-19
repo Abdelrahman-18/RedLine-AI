@@ -244,6 +244,23 @@ class LuggageStateMachine:
         ppm = self.distance_estimator.estimate_ppm(y_mid, reference_person_bbox=person.bbox)
         return dist_m, ppm
 
+    def _nearest_person_distance(
+        self,
+        ground_pt: tuple[float, float],
+        persons: dict[int, Detection],
+    ) -> tuple[Optional[int], Optional[float], Optional[float]]:
+        """Return (nearest_person_id, distance_m, local_px_per_m) among currently visible persons."""
+        best_pid: Optional[int] = None
+        best_dist: Optional[float] = None
+        best_ppm: Optional[float] = None
+        for pid, person in persons.items():
+            dist_m, ppm = self._measure_owner_distance(ground_pt, person)
+            if best_dist is None or dist_m < best_dist:
+                best_pid = pid
+                best_dist = dist_m
+                best_ppm = ppm
+        return best_pid, best_dist, best_ppm
+
     def _update_owner_scores(
         self,
         rec: _BagRecord,
@@ -580,6 +597,23 @@ class LuggageStateMachine:
                         rec.state = BagState.STATIC_ATTENDED
                     continue
             else:
+                if (
+                    rec.owner_id is None
+                    and self.config.unowned_attend_radius_m > 0.0
+                    and persons
+                ):
+                    _, nearest_dist, nearest_ppm = self._nearest_person_distance(
+                        bag.ground_point, persons
+                    )
+                    if (
+                        nearest_dist is not None
+                        and nearest_dist <= self.config.unowned_attend_radius_m
+                    ):
+                        rec.last_owner_distance_m = nearest_dist
+                        rec.last_local_ppm = nearest_ppm
+                        if not rec.alert_emitted:
+                            rec.state = BagState.STATIC_ATTENDED
+                        continue
                 rec.last_owner_distance_m = None
 
             # Owner is > 5.0m away, unknown, or absent from frame -> advance timer.
@@ -642,7 +676,25 @@ class LuggageStateMachine:
                 rec.last_local_ppm = ppm
                 owner_within_radius = dist_m <= self.config.owner_proximity_radius_m
             else:
-                rec.last_owner_distance_m = None
+                if (
+                    rec.owner_id is None
+                    and self.config.unowned_attend_radius_m > 0.0
+                    and persons
+                ):
+                    _, nearest_dist, nearest_ppm = self._nearest_person_distance(
+                        rec.ground_point, persons
+                    )
+                    if (
+                        nearest_dist is not None
+                        and nearest_dist <= self.config.unowned_attend_radius_m
+                    ):
+                        rec.last_owner_distance_m = nearest_dist
+                        rec.last_local_ppm = nearest_ppm
+                        owner_within_radius = True
+                    else:
+                        rec.last_owner_distance_m = None
+                else:
+                    rec.last_owner_distance_m = None
 
             # Case B: Confirmed occlusion (person blocking view OR floor still occupied) -> keep ticking!
             # Guard: for unknown dual_bg blobs (not verified YOLO luggage), do NOT tick/alert solely
