@@ -1,11 +1,14 @@
-"""OpenCV visualization overlays for luggage states, 5m owner tethers, and latency HUD."""
+"""OpenCV visualization overlays for luggage states, 5m owner tethers, ROI zones, and debug HUD."""
 
 from __future__ import annotations
 
 import math
+import os
+from typing import Optional
 
 import cv2
 import numpy as np
+from shapely.geometry import MultiPolygon, Polygon
 
 from vision_engine.luggage.schemas import (
     PERSON_CLASS_ID,
@@ -15,13 +18,18 @@ from vision_engine.luggage.schemas import (
     VisualizerConfig,
 )
 
-# BGR state palette (green / cyan-green / amber / red)
+# BGR state palette (sky-blue carried / green moving / teal-green attended / amber / red)
 _STATE_COLORS: dict[BagState, tuple[int, int, int]] = {
+    BagState.CARRIED: (235, 175, 45),
     BagState.MOVING: (60, 200, 60),
     BagState.STATIC_ATTENDED: (120, 220, 0),
     BagState.UNATTENDED_COUNTDOWN: (0, 180, 255),
     BagState.TIER_2_ABANDONED_ALERT: (0, 0, 255),
 }
+
+
+def _env_debug_overlay() -> bool:
+    return os.getenv("DEBUG_OVERLAY", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _draw_dashed_line(
@@ -77,8 +85,34 @@ def _draw_label(
     )
 
 
+def _draw_shapely_zone(
+    canvas: np.ndarray,
+    geom: Polygon | MultiPolygon,
+    fill_color: tuple[int, int, int],
+    border_color: tuple[int, int, int],
+    alpha: float = 0.14,
+    label: Optional[str] = None,
+) -> None:
+    polys = list(geom.geoms) if isinstance(geom, MultiPolygon) else [geom]
+    overlay = canvas.copy()
+    first_pt: Optional[tuple[int, int]] = None
+    for p in polys:
+        if p.is_empty:
+            continue
+        ext = np.round(np.asarray(p.exterior.coords, dtype=np.float64)).astype(np.int32)
+        if len(ext) < 3:
+            continue
+        if first_pt is None:
+            first_pt = (int(ext[0, 0]), int(ext[0, 1]))
+        cv2.fillPoly(overlay, [ext], fill_color)
+        cv2.polylines(canvas, [ext], True, border_color, 2, cv2.LINE_AA)
+    cv2.addWeighted(overlay, alpha, canvas, 1.0 - alpha, 0, canvas)
+    if label and first_pt is not None:
+        _draw_label(canvas, label, (first_pt[0], max(20, first_pt[1])), border_color, font_scale=0.40)
+
+
 class LuggageVisualizer:
-    """Draws bounding boxes, state badges, owner-bag meter tether lines, and FPS HUD."""
+    """Draws bounding boxes, state badges, owner-bag meter tether lines, ROI zones, and HUD."""
 
     def __init__(self, config: VisualizerConfig, abandon_threshold_sec: float = 30.0) -> None:
         self.config = config
@@ -93,9 +127,33 @@ class LuggageVisualizer:
         inference_ms: float,
         avg_fps: float,
         owner_proximity_radius_m: float = 5.0,
+        monitored_polygon: Optional[Polygon | MultiPolygon] = None,
+        exclusion_polygons: Optional[list[Polygon | MultiPolygon]] = None,
     ) -> np.ndarray:
         """Render overlays onto a copy of the input BGR frame."""
         canvas = frame.copy()
+        debug_on = bool(self.config.debug_overlay or _env_debug_overlay())
+
+        if self.config.show_roi:
+            if monitored_polygon is not None:
+                _draw_shapely_zone(
+                    canvas,
+                    monitored_polygon,
+                    fill_color=(160, 200, 40),
+                    border_color=(180, 230, 60),
+                    alpha=0.10,
+                    label="MONITORED ROI",
+                )
+            if exclusion_polygons:
+                for idx, ex_poly in enumerate(exclusion_polygons, start=1):
+                    _draw_shapely_zone(
+                        canvas,
+                        ex_poly,
+                        fill_color=(60, 60, 180),
+                        border_color=(90, 90, 220),
+                        alpha=0.18,
+                        label=f"EXCLUDE-{idx}",
+                    )
 
         if self.config.show_person_boxes:
             for det in detections:
@@ -116,7 +174,9 @@ class LuggageVisualizer:
             cv2.rectangle(canvas, (x1, y1), (x2, y2), color, thickness)
 
             owner_tag = f"O:{snap.owner_id}" if snap.owner_id is not None else "O:UNK"
-            if snap.state == BagState.MOVING:
+            if snap.state == BagState.CARRIED:
+                badge = f"B-{snap.bag_id} [{snap.class_name}] CARRIED ({owner_tag})"
+            elif snap.state == BagState.MOVING:
                 badge = f"B-{snap.bag_id} [{snap.class_name}] MOVING ({owner_tag})"
             elif snap.state == BagState.STATIC_ATTENDED:
                 badge = f"B-{snap.bag_id} ATTENDED [PAUSED] ({owner_tag})"
@@ -132,6 +192,19 @@ class LuggageVisualizer:
                 badge += " [OCCLUDED]"
 
             _draw_label(canvas, badge, (x1, y1), color, text_color=(255, 255, 255))
+
+            if debug_on:
+                ppm_str = f"{snap.local_px_per_m:.0f}" if snap.local_px_per_m is not None else "-"
+                bg_str = f"{snap.bg_diff_score:.2f}" if snap.bg_diff_score is not None else "-"
+                dbg = f"sc:{snap.owner_score:.1f} ppm:{ppm_str} bg:{bg_str} {snap.source}"
+                _draw_label(
+                    canvas,
+                    dbg,
+                    (x1, min(canvas.shape[0] - 4, y2 + 16)),
+                    (30, 30, 36),
+                    text_color=(220, 235, 245),
+                    font_scale=0.38,
+                )
 
             if self.config.show_tether_line and snap.owner_bbox is not None:
                 bx = int((snap.bbox[0] + snap.bbox[2]) * 0.5)
@@ -150,7 +223,7 @@ class LuggageVisualizer:
 
         if self.config.show_hud:
             overlay = canvas.copy()
-            cv2.rectangle(overlay, (8, 8), (345, 92), (18, 18, 22), -1)
+            cv2.rectangle(overlay, (8, 8), (360, 92), (18, 18, 22), -1)
             cv2.addWeighted(overlay, 0.72, canvas, 0.28, 0, canvas)
             cv2.putText(
                 canvas,

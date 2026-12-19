@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -13,8 +14,16 @@ from typing import Optional
 
 import cv2
 
-# Ensure repo root is importable regardless of cwd
+# Ensure repo root is importable and keep all caches/temp artifacts strictly on D:\
 REPO_ROOT = Path(__file__).resolve().parent.parent
+for _k, _p in (
+    ("YOLO_CONFIG_DIR", REPO_ROOT / ".cache" / "ultralytics"),
+    ("HF_HOME", REPO_ROOT / ".cache" / "huggingface"),
+    ("TMP", REPO_ROOT / ".tmp"),
+    ("TEMP", REPO_ROOT / ".tmp"),
+):
+    _p.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault(_k, str(_p))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -28,10 +37,11 @@ from vision_engine.luggage.schemas import (
 
 _STATE_RANK: dict[str, int] = {
     "NONE": 0,
-    BagState.MOVING.value: 1,
-    BagState.STATIC_ATTENDED.value: 2,
-    BagState.UNATTENDED_COUNTDOWN.value: 3,
-    BagState.TIER_2_ABANDONED_ALERT.value: 4,
+    BagState.CARRIED.value: 1,
+    BagState.MOVING.value: 2,
+    BagState.STATIC_ATTENDED.value: 3,
+    BagState.UNATTENDED_COUNTDOWN.value: 4,
+    BagState.TIER_2_ABANDONED_ALERT.value: 5,
 }
 
 
@@ -373,9 +383,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--scale-mode",
-        choices=["fixed", "person_height"],
+        choices=["fixed", "person_height", "perspective"],
         default=None,
         help="Optional distance fallback scale mode override.",
+    )
+    parser.add_argument(
+        "--tracker",
+        type=str,
+        default=None,
+        help="Optional tracker YAML override (e.g. vision_engine/configs/redline_tracker.yaml or botsort.yaml).",
     )
     parser.add_argument(
         "--imgsz",
@@ -405,6 +421,8 @@ def main() -> None:
         cfg.state_machine.abandon_threshold_sec = args.abandon_sec
     if args.scale_mode is not None:
         cfg.distance.scale_mode = args.scale_mode
+    if args.tracker is not None:
+        cfg.tracker.config = args.tracker
     if args.imgsz is not None:
         cfg.detector.imgsz = args.imgsz
 

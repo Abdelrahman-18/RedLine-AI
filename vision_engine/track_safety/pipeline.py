@@ -79,6 +79,7 @@ class TrackSafetyPipeline:
     ) -> TrackSafetyFrameResult:
         """Process one BGR frame strictly in Path A (zero LLMs, zero DB writes)."""
         t0 = time.perf_counter()
+        frame_shape = (int(frame.shape[0]), int(frame.shape[1]))
         pose_dets, pose_ms = self.pose_tracker.track_frame(frame)
         person_bboxes = [det.bbox for det in pose_dets]
         poly_geom, seg_ms = self.polygon_manager.maybe_refresh(
@@ -86,12 +87,14 @@ class TrackSafetyPipeline:
             timestamp=timestamp,
             person_bboxes=person_bboxes,
         )
+        caution_geom = self.polygon_manager.get_caution_polygon(frame_shape=frame_shape)
 
         snapshots, events, stgcn_ms, shapely_ms = self.intrusion_engine.update(
             detections=pose_dets,
             polygon_mgr=self.polygon_manager,
             timestamp=timestamp,
             base_latency_ms=grab_ms + pose_ms + seg_ms,
+            frame_shape=frame_shape,
         )
         total_compute_ms = (time.perf_counter() - t0) * 1000.0
         total_path_a_ms = grab_ms + total_compute_ms
@@ -101,6 +104,7 @@ class TrackSafetyPipeline:
             annotated = self.visualizer.draw(
                 frame=frame,
                 track_polygon=poly_geom,
+                caution_polygon=caution_geom,
                 snapshots=snapshots,
                 camera_id=self.config.camera_id,
                 grab_ms=grab_ms,

@@ -1,13 +1,15 @@
 camera_id: "platform_track_01"
 
 pose_tracker:
-  model_path: "weights/yolo26n-pose.pt"
+  model_path: "weights/yolo26m-pose.pt"
+  fallback_model_path: "weights/yolo26s-pose.pt"
   device: 0
   half: true
   conf: 0.25
   iou: 0.45
-  imgsz: 640
-  tracker: "botsort.yaml"
+  imgsz: 960
+  tracker: "vision_engine/configs/redline_tracker.yaml"
+  fallback_tracker: "vision_engine/configs/redline_botsort_fallback.yaml"
   persist: true
 
 fall_classifier:
@@ -34,7 +36,8 @@ track_polygon:
   max_corridor_width_ratio: 0.70 # Cap scanline corridor bridging width (< 70% frame width)
   simplify_perimeter_ratio: 0.002 # cv2.approxPolyDP ratio * perimeter
   simplify_epsilon_px: 4.0       # Fallback cv2.approxPolyDP epsilon
-  safety_margin_px: 10.0         # Shapely polygon.buffer(10.0) edge safety margin
+  safety_margin_px: 10.0         # Shapely polygon.buffer(10.0) inner hazard edge buffer
+  caution_margin_px: 35.0        # Dashed amber EDGE_WARNING margin outside Track_Polygon
   fill_corridor_hull: true       # Bridge parallel rail contours into solid track-bed corridor
   enable_scanline_bridging: true
   enable_lower_rail_extrapolation: true
@@ -47,9 +50,33 @@ escalation:
   intrusion_dwell_sec: 0.5
   ankle_conf_threshold: 0.25
   alert_cooldown_sec: 5.0
-  max_track_lost_sec: 3.0
+  max_track_lost_sec: 6.0
+  # Multi-point RedLine breach & trajectory hysteresis
+  breach_confirm_frames: 2
+  breach_deep_px: 20.0
+  breach_clear_frames: 5
+  include_bbox_bottom_backup: true
+  bottom_backup_inset_ratio: 0.03
+  # Hybrid biomechanical + ST-GCN fall fusion
+  enable_hybrid_fall: true
+  kp_ema_alpha: 0.45
+  kp_carry_max_frames: 3
+  fall_torso_angle_deg: 52.0
+  fall_height_ratio_max: 0.65
+  fall_aspect_ratio_min: 1.05
+  fall_drop_speed_min: 0.28
+  fall_drop_angle_deg: 45.0
+  track_fall_confirm_frames: 3
+  track_fall_stgcn_prob: 0.70
+  track_fall_stgcn_angle_deg: 40.0
+  platform_fall_stgcn_prob: 0.55
+  platform_fall_stgcn_sec: 0.4
+  platform_fall_pose_only_sec: 0.9
+  platform_fall_max_move_ratio: 0.12
 
 visualizer:
   show_track_polygon: true
+  show_caution_margin: true
   show_skeletons: true
   show_hud: true
+  debug_overlay: false

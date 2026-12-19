@@ -1,0 +1,17 @@
+# RedLine AI Fixed-CCTV Fallback Tracker (BoT-SORT without native ReID features)
+# Automatically used for TensorRT (.engine) / ONNX / OpenVINO / TFLite exports.
+
+tracker_type: botsort
+track_high_thresh: 0.25
+track_low_thresh: 0.1
+new_track_thresh: 0.45
+track_buffer: 90       # Keep lost tracks alive ~3s @ 30 FPS (longer occlusion survival)
+match_thresh: 0.8
+fuse_score: True
+
+gmc_method: none       # Fixed station CCTV camera (no global motion compensation overhead)
+
+proximity_thresh: 0.5
+appearance_thresh: 0.8
+with_reid: False
+model: auto

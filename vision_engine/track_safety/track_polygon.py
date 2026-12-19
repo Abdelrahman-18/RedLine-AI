@@ -11,7 +11,8 @@ from typing import Optional
 import cv2
 import numpy as np
 import torch
-from shapely.geometry import MultiPolygon, Point, Polygon, box
+from shapely import make_valid
+from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 from ultralytics import YOLO
@@ -31,6 +32,12 @@ class TrackPolygonManager:
         self.config = config
         self._manual_mode = False
         self._cached_polygon: Optional[BaseGeometry] = None
+        self._cached_caution_polygon: Optional[BaseGeometry] = None
+        self._cached_size: Optional[tuple[int, int]] = None  # (width, height)
+        self._raw_manual_rings: Optional[list[list[tuple[float, float]]]] = None
+        self._raw_manual_normalized: bool = False
+        self._ref_size: Optional[tuple[int, int]] = None  # (ref_w, ref_h)
+        self._manual_safety_margin_px: Optional[float] = None
         self._last_refresh_ts: Optional[float] = None
         self._first_refresh_ts: Optional[float] = None
         self._warmup_count: int = 0
@@ -66,11 +73,67 @@ class TrackPolygonManager:
         with self._lock:
             return self._cached_polygon
 
+    @property
+    def caution_polygon(self) -> Optional[BaseGeometry]:
+        with self._lock:
+            return self._cached_caution_polygon
+
+    @staticmethod
+    def _extract_polygonal(geom: BaseGeometry) -> list[Polygon]:
+        if geom.is_empty:
+            return []
+        if isinstance(geom, Polygon):
+            return [geom] if geom.area > 0.0 else []
+        if isinstance(geom, (MultiPolygon, GeometryCollection)):
+            out: list[Polygon] = []
+            for sub in geom.geoms:
+                out.extend(TrackPolygonManager._extract_polygonal(sub))
+            return out
+        return []
+
+    def _build_manual_geometries(
+        self,
+        rings: list[list[tuple[float, float]]],
+        scale_x: float,
+        scale_y: float,
+        margin_px: float,
+    ) -> tuple[BaseGeometry, Optional[BaseGeometry]]:
+        polys: list[Polygon] = []
+        for ring in rings:
+            scaled = [(x * scale_x, y * scale_y) for x, y in ring]
+            poly = Polygon(scaled)
+            if not poly.is_valid:
+                poly_repaired = make_valid(poly)
+                polys.extend(self._extract_polygonal(poly_repaired))
+            elif not poly.is_empty and poly.area > 0.0:
+                polys.append(poly)
+
+        if not polys:
+            raise ValueError("Provided coordinates produced an empty or degenerate polygon.")
+
+        geom: BaseGeometry = unary_union(polys)
+        if not geom.is_valid:
+            repaired_parts = self._extract_polygonal(make_valid(geom))
+            if not repaired_parts:
+                raise ValueError("Repaired polygon geometry is empty.")
+            geom = unary_union(repaired_parts)
+
+        if margin_px > 0.0:
+            geom = geom.buffer(margin_px)
+        caution_geom: Optional[BaseGeometry] = (
+            geom.buffer(self.config.caution_margin_px)
+            if self.config.caution_margin_px > 0.0
+            else None
+        )
+        return geom, caution_geom
+
     def reset(self) -> None:
         """Reset cached segmentation polygon and refresh timer between independent videos."""
         with self._lock:
             if not self._manual_mode:
                 self._cached_polygon = None
+                self._cached_caution_polygon = None
+                self._cached_size = None
                 self._last_refresh_ts = None
                 self._first_refresh_ts = None
                 self._warmup_count = 0
@@ -83,8 +146,10 @@ class TrackPolygonManager:
         self,
         points: list[list[float]] | list[tuple[float, float]] | list[list[list[float]]],
         safety_margin_px: float | None = None,
-    ) -> BaseGeometry:
-        """Set or hot-reload a manual Track_Polygon override without restarting the stream."""
+        ref_size: tuple[int, int] | None = None,
+        normalized: bool | None = None,
+    ) -> Optional[BaseGeometry]:
+        """Set or hot-reload a manual Track_Polygon override (pixel or normalized [0..1])."""
         if not points:
             raise ValueError("Polygon points must not be empty.")
 
@@ -94,32 +159,83 @@ class TrackPolygonManager:
         else:
             raw_polys = [points]  # Single polygon ring
 
-        polys: list[Polygon] = []
+        rings: list[list[tuple[float, float]]] = []
+        all_coords: list[tuple[float, float]] = []
         for ring in raw_polys:
             if len(ring) < 3:
                 raise ValueError("Each polygon must contain at least 3 coordinate points.")
-            poly = Polygon([(float(p[0]), float(p[1])) for p in ring])
-            if not poly.is_valid:
-                poly = poly.buffer(0)
-            if not poly.is_empty and poly.area > 0.0:
-                polys.append(poly)
+            parsed = [(float(p[0]), float(p[1])) for p in ring]
+            rings.append(parsed)
+            all_coords.extend(parsed)
 
-        if not polys:
-            raise ValueError("Provided coordinates produced an empty or invalid polygon.")
+        if normalized is None:
+            is_norm = all(0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 for x, y in all_coords)
+        else:
+            is_norm = bool(normalized)
 
-        geom: BaseGeometry = unary_union(polys)
         margin = self.config.safety_margin_px if safety_margin_px is None else float(safety_margin_px)
-        if margin > 0.0:
-            geom = geom.buffer(margin)
+
+        # Validate geometry immediately (raises ValueError on degenerate/empty shapes).
+        valid_scale = 1000.0 if is_norm else 1.0
+        geom_preview, caution_preview = self._build_manual_geometries(
+            rings=rings,
+            scale_x=valid_scale,
+            scale_y=valid_scale,
+            margin_px=0.0 if is_norm else margin,
+        )
 
         with self._lock:
-            self._cached_polygon = geom
+            self._raw_manual_rings = rings
+            self._raw_manual_normalized = is_norm
+            self._ref_size = (int(ref_size[0]), int(ref_size[1])) if ref_size is not None else None
+            self._manual_safety_margin_px = margin
             self._manual_mode = True
             self._last_refresh_ts = 0.0
-        return geom
+            if is_norm:
+                self._cached_polygon = None
+                self._cached_caution_polygon = None
+                self._cached_size = None
+                return geom_preview
+            self._cached_polygon = geom_preview
+            self._cached_caution_polygon = caution_preview
+            self._cached_size = self._ref_size
+            return geom_preview
 
-    def load_manual_polygon_json(self, path: str | Path) -> BaseGeometry:
-        """Load a manual polygon calibration JSON (with optional safety_margin_px buffer)."""
+    def ensure_resolution(self, frame_h: int, frame_w: int) -> Optional[BaseGeometry]:
+        """Scale manual/normalized polygons to exact runtime (frame_h, frame_w)."""
+        with self._lock:
+            target = (int(frame_w), int(frame_h))
+            if not self._manual_mode or self._raw_manual_rings is None:
+                return self._cached_polygon
+            if self._cached_polygon is not None and self._cached_size == target:
+                return self._cached_polygon
+
+            margin = (
+                self.config.safety_margin_px
+                if self._manual_safety_margin_px is None
+                else self._manual_safety_margin_px
+            )
+            if self._raw_manual_normalized:
+                sx, sy = float(frame_w), float(frame_h)
+            elif self._ref_size is not None and self._ref_size[0] > 0 and self._ref_size[1] > 0:
+                sx = float(frame_w) / float(self._ref_size[0])
+                sy = float(frame_h) / float(self._ref_size[1])
+            else:
+                sx, sy = 1.0, 1.0
+
+            geom, caution_geom = self._build_manual_geometries(
+                rings=self._raw_manual_rings,
+                scale_x=sx,
+                scale_y=sy,
+                margin_px=margin,
+            )
+            self._cached_polygon = geom
+            self._cached_caution_polygon = caution_geom
+            self._cached_size = target
+            return geom
+
+    def load_manual_polygon_json(self, path: str | Path) -> Optional[BaseGeometry]:
+        """Load a manual polygon calibration JSON (supports ref_w/ref_h and normalized coords)."""
         with Path(path).open("r", encoding="utf-8") as f:
             data = json.load(f)
 
@@ -131,12 +247,27 @@ class TrackPolygonManager:
             raise ValueError(f"Manual polygon JSON {path} must define 'polygon' or 'polygons'.")
 
         margin = float(data.get("safety_margin_px", self.config.safety_margin_px))
-        return self.set_manual_polygon(raw_polys, safety_margin_px=margin)
+        ref_size: tuple[int, int] | None = None
+        if data.get("ref_w") and data.get("ref_h"):
+            ref_size = (int(data["ref_w"]), int(data["ref_h"]))
+        normalized = data.get("normalized") if "normalized" in data else None
+        return self.set_manual_polygon(
+            raw_polys,
+            safety_margin_px=margin,
+            ref_size=ref_size,
+            normalized=normalized,
+        )
 
-    def save_polygon_json(self, path: str | Path, camera_id: str) -> None:
+    def save_polygon_json(
+        self,
+        path: str | Path,
+        camera_id: str,
+        frame_size: tuple[int, int] | None = None,
+    ) -> None:
         """Save the currently cached polygon exterior rings to a calibration JSON."""
         with self._lock:
             cached = self._cached_polygon
+            size = frame_size or self._cached_size
         if cached is None or cached.is_empty:
             raise RuntimeError("No cached track polygon available to save.")
 
@@ -146,18 +277,18 @@ class TrackPolygonManager:
             for g in geoms
             if isinstance(g, Polygon)
         ]
+        payload: dict[str, object] = {
+            "camera_id": camera_id,
+            "safety_margin_px": 0.0,  # Already buffered in saved geometry
+            "polygons": polygons,
+        }
+        if size is not None:
+            payload["ref_w"] = int(size[0])
+            payload["ref_h"] = int(size[1])
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "camera_id": camera_id,
-                    "safety_margin_px": 0.0,  # Already buffered in saved geometry
-                    "polygons": polygons,
-                },
-                f,
-                indent=2,
-            )
+            json.dump(payload, f, indent=2)
 
     def _extract_raw_rail_mask(self, results: list[object], frame_h: int, frame_w: int) -> np.ndarray:
         """Rasterize filtered native YOLO-Seg track masks using retina_masks / masks.xy."""
@@ -402,7 +533,8 @@ class TrackPolygonManager:
         """Return cached track Shapely polygon; refresh with warmup + person-protected 60s guard."""
         with self._lock:
             if self._manual_mode:
-                return self._cached_polygon, 0.0
+                frame_h, frame_w = frame.shape[:2]
+                return self.ensure_resolution(frame_h, frame_w), 0.0
 
             in_warmup = (
                 self._first_refresh_ts is not None
@@ -454,7 +586,8 @@ class TrackPolygonManager:
 
         with self._lock:
             if self._manual_mode:
-                return self._cached_polygon, 0.0
+                frame_h, frame_w = frame.shape[:2]
+                return self.ensure_resolution(frame_h, frame_w), 0.0
             if in_warmup or self._first_refresh_ts is None:
                 if self._warmup_raw_mask is None or self._warmup_raw_mask.shape != raw_mask.shape:
                     self._warmup_raw_mask = raw_mask.copy()
@@ -468,6 +601,12 @@ class TrackPolygonManager:
             # Keep existing polygon and raw rail mask if a momentary frame fails to detect a track mask.
             if geom is not None or self._cached_polygon is None:
                 self._cached_polygon = geom
+                self._cached_size = (frame_w, frame_h)
+                self._cached_caution_polygon = (
+                    geom.buffer(self.config.caution_margin_px)
+                    if (geom is not None and self.config.caution_margin_px > 0.0)
+                    else None
+                )
             if np.any(mask_for_geom) or self.last_raw_rail_mask is None:
                 self.last_raw_rail_mask = mask_for_geom.copy()
             if self._first_refresh_ts is None:
@@ -486,9 +625,72 @@ class TrackPolygonManager:
         """Backwards-compatible alias delegating to maybe_refresh."""
         return self.maybe_refresh(frame, timestamp=timestamp, person_bboxes=person_bboxes)
 
-    def intersects_point(self, x: float, y: float) -> bool:
+    def get_caution_polygon(self, frame_shape: tuple[int, int] | None = None) -> Optional[BaseGeometry]:
+        """Return outer dashed amber caution polygon buffered by caution_margin_px."""
+        if frame_shape is not None:
+            self.ensure_resolution(frame_shape[0], frame_shape[1])
+        with self._lock:
+            return self._cached_caution_polygon
+
+    def intersects_point(
+        self,
+        x: float,
+        y: float,
+        frame_shape: tuple[int, int] | None = None,
+    ) -> bool:
         """Deterministic Shapely check testing whether point (x, y) lies inside Track_Polygon."""
+        if frame_shape is not None:
+            self.ensure_resolution(frame_shape[0], frame_shape[1])
         with self._lock:
             if self._cached_polygon is None or self._cached_polygon.is_empty:
                 return False
             return bool(self._cached_polygon.intersects(Point(float(x), float(y))))
+
+    def intersects_segment(
+        self,
+        p0: tuple[float, float],
+        p1: tuple[float, float],
+        frame_shape: tuple[int, int] | None = None,
+    ) -> bool:
+        """Return True if the trajectory segment from p0 to p1 crosses/touches Track_Polygon."""
+        if frame_shape is not None:
+            self.ensure_resolution(frame_shape[0], frame_shape[1])
+        with self._lock:
+            if self._cached_polygon is None or self._cached_polygon.is_empty:
+                return False
+            seg = LineString([(float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1]))])
+            return bool(self._cached_polygon.intersects(seg))
+
+    def point_depth_inside(
+        self,
+        x: float,
+        y: float,
+        frame_shape: tuple[int, int] | None = None,
+    ) -> float:
+        """Return inward distance (px) from polygon boundary if point is inside, else 0.0."""
+        if frame_shape is not None:
+            self.ensure_resolution(frame_shape[0], frame_shape[1])
+        with self._lock:
+            if self._cached_polygon is None or self._cached_polygon.is_empty:
+                return 0.0
+            pt = Point(float(x), float(y))
+            if not self._cached_polygon.intersects(pt):
+                return 0.0
+            return float(pt.distance(self._cached_polygon.boundary))
+
+    def intersects_caution_point(
+        self,
+        x: float,
+        y: float,
+        frame_shape: tuple[int, int] | None = None,
+    ) -> bool:
+        """Return True if point lies inside the outer caution margin but outside Track_Polygon."""
+        if frame_shape is not None:
+            self.ensure_resolution(frame_shape[0], frame_shape[1])
+        with self._lock:
+            if self._cached_caution_polygon is None or self._cached_caution_polygon.is_empty:
+                return False
+            pt = Point(float(x), float(y))
+            if self._cached_polygon is not None and self._cached_polygon.intersects(pt):
+                return False
+            return bool(self._cached_caution_polygon.intersects(pt))

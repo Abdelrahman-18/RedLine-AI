@@ -1,9 +1,11 @@
-"""Stage 1 & 2: YOLO26m (FP16 / TensorRT .engine) + BoT-SORT detection & tracking wrapper."""
+"""Stage 1 & 2: YOLO26m (FP16 / TensorRT .engine) + fixed-CCTV ReID tracker wrapper."""
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import torch
@@ -17,15 +19,53 @@ from vision_engine.luggage.schemas import (
     TrackerConfig,
 )
 
+logger = logging.getLogger("redline.luggage_detector")
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_NO_REID_SUFFIXES = frozenset({".engine", ".onnx", ".openvino", ".tflite"})
+
+
+def _resolve_repo_path(raw: str, check_weights: bool = False) -> str:
+    p = Path(raw)
+    if p.is_absolute() or p.exists():
+        return str(p)
+    repo_p = REPO_ROOT / p
+    if repo_p.exists():
+        return str(repo_p)
+    if check_weights:
+        weights_p = REPO_ROOT / "weights" / p.name
+        if weights_p.exists():
+            return str(weights_p)
+    return str(raw)
+
 
 class DetectorTracker:
-    """Runs Ultralytics detection + BoT-SORT tracking on CUDA FP16 or TensorRT."""
+    """Runs Ultralytics detection + fixed-CCTV tracking on CUDA FP16 or TensorRT."""
 
     def __init__(self, detector_cfg: DetectorConfig, tracker_cfg: TrackerConfig) -> None:
         self.detector_cfg = detector_cfg
         self.tracker_cfg = tracker_cfg
-        self._is_engine = Path(detector_cfg.model_path).suffix.lower() == ".engine"
-        self.model = YOLO(detector_cfg.model_path)
+
+        self.resolved_model_path = _resolve_repo_path(detector_cfg.model_path, check_weights=True)
+        suffix = Path(self.resolved_model_path).suffix.lower()
+        self._is_engine = suffix == ".engine"
+        self._needs_fallback_tracker = suffix in _NO_REID_SUFFIXES
+
+        primary_tracker = _resolve_repo_path(tracker_cfg.config)
+        fallback_tracker = _resolve_repo_path(tracker_cfg.fallback_config)
+        if self._needs_fallback_tracker:
+            logger.info(
+                "Exported luggage backend (%s) lacks native ReID features; using fallback tracker %s.",
+                suffix,
+                fallback_tracker,
+            )
+            self.active_tracker = fallback_tracker
+        else:
+            self.active_tracker = primary_tracker
+        self._fallback_tracker = fallback_tracker
+        self._tracker_fallback_attempted = self._needs_fallback_tracker
+
+        self.model = YOLO(self.resolved_model_path)
 
         # Only enable FP16 when a CUDA device is active.
         cuda_ok = torch.cuda.is_available() and str(detector_cfg.device).lower() != "cpu"
@@ -61,13 +101,20 @@ class DetectorTracker:
         self.total_infer_ms = 0.0
         self.inference_times_ms.clear()
 
-    def track_frame(self, frame: np.ndarray) -> tuple[list[Detection], float]:
-        """Run detection + tracking on a single BGR frame and return (detections, ms)."""
-        t0 = time.perf_counter()
+    def _build_track_kwargs(
+        self,
+        tracker_cfg: str,
+        classes_override: Optional[list[int]] = None,
+    ) -> dict[str, object]:
+        classes = (
+            list(classes_override)
+            if classes_override is not None
+            else list(self.detector_cfg.target_classes)
+        )
         track_kwargs: dict[str, object] = {
             "persist": self.tracker_cfg.persist,
-            "tracker": self.tracker_cfg.config,
-            "classes": self.detector_cfg.target_classes,
+            "tracker": tracker_cfg,
+            "classes": classes,
             "conf": self.detector_cfg.conf,
             "iou": self.detector_cfg.iou,
             "imgsz": self.detector_cfg.imgsz,
@@ -80,8 +127,37 @@ class DetectorTracker:
                     track_kwargs["quantize"] = 16
             else:
                 track_kwargs["half"] = self._use_half
+        return track_kwargs
 
-        results = self.model.track(frame, **track_kwargs)
+    def track_frame(
+        self,
+        frame: np.ndarray,
+        classes_override: Optional[list[int]] = None,
+    ) -> tuple[list[Detection], float]:
+        """Run detection + tracking on a single BGR frame and return (detections, ms)."""
+        t0 = time.perf_counter()
+        try:
+            results = self.model.track(
+                frame,
+                **self._build_track_kwargs(self.active_tracker, classes_override=classes_override),
+            )
+        except Exception as exc:
+            if self._tracker_fallback_attempted:
+                raise
+            logger.warning(
+                "Luggage tracker '%s' failed (%s); switching to BoT-SORT fallback '%s'.",
+                self.active_tracker,
+                exc,
+                self._fallback_tracker,
+            )
+            self._tracker_fallback_attempted = True
+            self.active_tracker = self._fallback_tracker
+            self.model.predictor = None
+            results = self.model.track(
+                frame,
+                **self._build_track_kwargs(self.active_tracker, classes_override=classes_override),
+            )
+
         infer_ms = (time.perf_counter() - t0) * 1000.0
 
         self.frame_count += 1

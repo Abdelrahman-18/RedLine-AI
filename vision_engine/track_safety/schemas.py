@@ -61,6 +61,9 @@ COCO_FLIP_PAIRS: tuple[tuple[int, int], ...] = (
     (15, 16),
 )
 
+NOSE_IDX: int = 0
+LEFT_SHOULDER_IDX: int = 5
+RIGHT_SHOULDER_IDX: int = 6
 LEFT_HIP_IDX: int = 11
 RIGHT_HIP_IDX: int = 12
 LEFT_ANKLE_IDX: int = 15
@@ -92,11 +95,24 @@ class PersonSafetySnapshot(BaseModel):
     keypoints: list[tuple[float, float, float]] = Field(min_length=17, max_length=17)
     fall_probability: float = Field(ge=0.0, le=1.0)
     in_track_zone: bool
+    in_caution_zone: bool = False
     track_dwell_sec: float = Field(ge=0.0)
     tier: AlertTier
+    safety_state: Literal[
+        "SAFE",
+        "EDGE_WARNING",
+        "PLATFORM_FALL",
+        "TRACK_INTRUSION",
+        "TRACK_FALL",
+    ] = "SAFE"
     trigger_interlock: bool
     foot_points: list[tuple[float, float]]
     buffer_len: int = Field(ge=0)
+    torso_angle_deg: float = 0.0
+    height_ratio: float = 1.0
+    aspect_ratio: float = 0.5
+    drop_speed: float = 0.0
+    pose_fallen: bool = False
 
 
 class TrackIntrusionEvent(BaseModel):
@@ -104,6 +120,12 @@ class TrackIntrusionEvent(BaseModel):
 
     camera_id: str
     event_type: Literal["CRITICAL_TRACK_INTERLOCK", "WARNING_TRIAGE"]
+    alert_label: Literal[
+        "TRACK_INTRUSION",
+        "TRACK_FALL",
+        "PLATFORM_FALL",
+        "WARNING_TRIAGE",
+    ] = "WARNING_TRIAGE"
     tier: Literal[1, 2]
     trigger_interlock: bool
     person_id: int
@@ -115,13 +137,15 @@ class TrackIntrusionEvent(BaseModel):
 
 
 class PoseTrackerConfig(BaseModel):
-    model_path: str = "weights/yolo26n-pose.pt"
+    model_path: str = "weights/yolo26m-pose.pt"
+    fallback_model_path: str = "weights/yolo26s-pose.pt"
     device: int | str = 0
     half: bool = True
     conf: float = Field(default=0.25, ge=0.0, le=1.0)
     iou: float = Field(default=0.45, ge=0.0, le=1.0)
-    imgsz: int = Field(default=640, gt=0)
-    tracker: str = "botsort.yaml"
+    imgsz: int = Field(default=960, gt=0)
+    tracker: str = "vision_engine/configs/redline_tracker.yaml"
+    fallback_tracker: str = "vision_engine/configs/redline_botsort_fallback.yaml"
     persist: bool = True
 
 
@@ -151,6 +175,7 @@ class TrackPolygonConfig(BaseModel):
     simplify_perimeter_ratio: float = Field(default=0.002, ge=0.0)
     simplify_epsilon_px: float = Field(default=4.0, ge=0.0)
     safety_margin_px: float = Field(default=10.0, ge=0.0)
+    caution_margin_px: float = Field(default=35.0, ge=0.0)
     fill_corridor_hull: bool = True
     enable_scanline_bridging: bool = True
     enable_lower_rail_extrapolation: bool = True
@@ -164,13 +189,39 @@ class EscalationConfig(BaseModel):
     intrusion_dwell_sec: float = Field(default=0.5, ge=0.0)
     ankle_conf_threshold: float = Field(default=0.25, ge=0.0, le=1.0)
     alert_cooldown_sec: float = Field(default=5.0, ge=0.0)
-    max_track_lost_sec: float = Field(default=3.0, ge=0.0)
+    max_track_lost_sec: float = Field(default=6.0, ge=0.0)
+
+    # Part 2: Multi-point breach & trajectory hysteresis
+    breach_confirm_frames: int = Field(default=2, ge=0)
+    breach_deep_px: float = Field(default=20.0, ge=0.0)
+    breach_clear_frames: int = Field(default=5, ge=1)
+    include_bbox_bottom_backup: bool = True
+    bottom_backup_inset_ratio: float = Field(default=0.03, ge=0.0, le=0.25)
+
+    # Part 3: Hybrid biomechanical + ST-GCN fall fusion
+    enable_hybrid_fall: bool = True
+    kp_ema_alpha: float = Field(default=0.45, gt=0.0, le=1.0)
+    kp_carry_max_frames: int = Field(default=3, ge=0)
+    fall_torso_angle_deg: float = Field(default=52.0, ge=0.0, le=180.0)
+    fall_height_ratio_max: float = Field(default=0.65, gt=0.0, le=1.5)
+    fall_aspect_ratio_min: float = Field(default=1.05, gt=0.0)
+    fall_drop_speed_min: float = Field(default=0.28, ge=0.0)
+    fall_drop_angle_deg: float = Field(default=45.0, ge=0.0, le=180.0)
+    track_fall_confirm_frames: int = Field(default=3, ge=1)
+    track_fall_stgcn_prob: float = Field(default=0.70, ge=0.0, le=1.0)
+    track_fall_stgcn_angle_deg: float = Field(default=40.0, ge=0.0, le=180.0)
+    platform_fall_stgcn_prob: float = Field(default=0.55, ge=0.0, le=1.0)
+    platform_fall_stgcn_sec: float = Field(default=0.4, ge=0.0)
+    platform_fall_pose_only_sec: float = Field(default=0.9, ge=0.0)
+    platform_fall_max_move_ratio: float = Field(default=0.12, ge=0.0)
 
 
 class TrackVisualizerConfig(BaseModel):
     show_track_polygon: bool = True
+    show_caution_margin: bool = True
     show_skeletons: bool = True
     show_hud: bool = True
+    debug_overlay: bool = False
 
 
 class TrackSafetyConfig(BaseModel):

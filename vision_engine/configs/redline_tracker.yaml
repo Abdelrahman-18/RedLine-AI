@@ -1,0 +1,8 @@
+# RedLine AI Fixed-CCTV Tracker Configuration (Ultralytics Tracker w/ native ReID)
+# Based on ultralytics-tracker.yaml (ultralytics >= 8.4.231)
+
+tracker_type: ultralytics-tracker
+with_reid: True        # Use native four-point YOLO appearance features
+track_low_thresh: 0.1  # Minimum score to maintain/report a track
+new_track_thresh: 0.45 # Starting confidence prior for new tracks
+max_age: 6.0           # Retain unobserved identity for 6.0s through pillar/crowd occlusions

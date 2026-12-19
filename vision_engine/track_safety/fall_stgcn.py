@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import time
 from collections import deque
 from pathlib import Path
@@ -18,6 +20,8 @@ from vision_engine.track_safety.schemas import (
     RIGHT_HIP_IDX,
     FallClassifierConfig,
 )
+
+logger = logging.getLogger("redline.fall_stgcn")
 
 NUM_COCO_JOINTS: int = 17
 NUM_STGCN_CHANNELS: int = 5  # (x_iso, y_iso, dx, dy, conf)
@@ -284,6 +288,31 @@ class FallSTGCNPredictor:
             ckpt = torch.load(weights_file, map_location=self.device, weights_only=True)
             state_dict = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
             self.model.load_state_dict(state_dict)
+            meta_file = weights_file.with_name(f"{weights_file.stem}_meta.json")
+            if meta_file.exists():
+                try:
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if meta.get("in_channels") not in (None, NUM_STGCN_CHANNELS):
+                        logger.warning(
+                            "ST-GCN meta in_channels=%s != expected %s (%s)",
+                            meta.get("in_channels"),
+                            NUM_STGCN_CHANNELS,
+                            meta_file,
+                        )
+                    if meta.get("window_size") not in (None, config.window_size):
+                        logger.warning(
+                            "ST-GCN meta window_size=%s != config window_size=%s (%s)",
+                            meta.get("window_size"),
+                            config.window_size,
+                            meta_file,
+                        )
+                    if meta.get("normalization") not in (None, "window_isotropic_early_hip_center"):
+                        logger.warning(
+                            "ST-GCN meta normalization='%s' differs from live preprocessor.",
+                            meta.get("normalization"),
+                        )
+                except Exception as exc:
+                    logger.warning("Failed to parse ST-GCN meta file %s: %s", meta_file, exc)
         elif not allow_uninitialized:
             raise FileNotFoundError(
                 f"ST-GCN weights not found at {weights_file}. Run scripts/train_stgcn_fall.py first."
@@ -297,19 +326,27 @@ class FallSTGCNPredictor:
             return [], 0.0
 
         t0 = time.perf_counter()
-        feats = np.stack(
-            [
-                preprocess_skeleton_window(
-                    w,
-                    target_len=self.config.window_size,
-                    min_joint_conf=self.config.min_joint_conf,
-                    savgol_window=self.config.savgol_window,
-                    savgol_polyorder=self.config.savgol_polyorder,
+        feat_list: list[np.ndarray] = []
+        for idx, w in enumerate(raw_windows):
+            feat = preprocess_skeleton_window(
+                w,
+                target_len=self.config.window_size,
+                min_joint_conf=self.config.min_joint_conf,
+                savgol_window=self.config.savgol_window,
+                savgol_polyorder=self.config.savgol_polyorder,
+            )
+            if feat.shape != (NUM_STGCN_CHANNELS, self.config.window_size, NUM_COCO_JOINTS):
+                logger.warning(
+                    "Unexpected ST-GCN feature shape at batch index %d: %s",
+                    idx,
+                    feat.shape,
                 )
-                for w in raw_windows
-            ],
-            axis=0,
-        )
+            elif not np.isfinite(feat).all():
+                logger.warning("Non-finite values detected in ST-GCN window %d; sanitizing.", idx)
+                feat = np.nan_to_num(feat, nan=0.0, posinf=4.0, neginf=-4.0)
+            feat_list.append(feat)
+
+        feats = np.stack(feat_list, axis=0)
         tensor = torch.from_numpy(feats).to(self.device, non_blocking=True)
         logits = self.model(tensor).squeeze(-1)
         probs = torch.sigmoid(logits).detach().cpu().tolist()

@@ -258,9 +258,12 @@ def test_config_yaml_loads_and_dual_bg_dedups() -> None:
     cfg_path = Path("configs/luggage_config.yaml")
     cfg = LuggagePipelineConfig.from_yaml(cfg_path)
     assert cfg.detector.model_path == "yolo26m.pt"
+    assert cfg.detector.imgsz == 960
+    assert cfg.detector.bag_detect_stride == 2
     assert cfg.detector.target_classes == [0, 24, 26, 28]
+    assert cfg.tracker.config == "vision_engine/configs/redline_luggage_tracker.yaml"
     assert cfg.dual_bg_hybrid.enable_dual_bg_hybrid is False
-    assert cfg.distance.scale_mode == "fixed"
+    assert cfg.distance.scale_mode == "perspective"
     assert cfg.distance.person_height_m == pytest.approx(1.70)
     assert cfg.state_machine.owner_proximity_radius_m == pytest.approx(5.0)
 
@@ -485,5 +488,297 @@ def test_detector_tracker_imgsz_passthrough() -> None:
     assert mock_model.track.call_count == 1
     _, kwargs = mock_model.track.call_args
     assert kwargs["imgsz"] == 960
+
+
+def test_comovement_owner_binding_beats_closer_bystander() -> None:
+    """Co-moving carrier beats a stationary bystander who was briefly closer on frame 0."""
+    sm = _make_sm(abandon_threshold_sec=5.0, static_confirm_sec=1.0, pixels_per_meter=50.0)
+
+    # Frame 0..3: Bystander (P-2) stands still at x=130 while real owner (P-1) walks in
+    # carrying bag B-10 from x=100 -> x=160 (co-moving 20px/s in +x direction).
+    for idx, x in enumerate([100.0, 120.0, 140.0, 160.0]):
+        bystander = _person(2, 130.0)
+        carrier = _person(1, x + 38.0)  # Further than bystander on Frame 0!
+        bag = _bag(10, x)
+        snaps, events = sm.update([bystander, carrier, bag], timestamp=float(idx))
+        assert not events
+
+    # Frame 4..5: Bag dropped at x=160 (static), carrier stands nearby while bystander stays at x=130
+    for t in [4.0, 5.0]:
+        snaps, _ = sm.update([_person(2, 130.0), _person(1, 200.0), _bag(10, 160.0)], timestamp=t)
+    assert snaps[0].owner_id == 1
+    assert snaps[0].state == BagState.STATIC_ATTENDED
+
+    # Carrier P-1 leaves >5m away (x=500 -> 6.8m) while bystander P-2 remains close (0.6m):
+    # Alert MUST fire because real owner P-1 abandoned the bag!
+    all_events: list[AbandonedLuggageEvent] = []
+    for t in range(6, 12):
+        snaps, events = sm.update([_person(2, 130.0), _person(1, 500.0), _bag(10, 160.0)], timestamp=float(t))
+        all_events.extend(events)
+    assert len(all_events) == 1
+    assert all_events[0].owner_id == 1
+
+
+def test_safe_carried_state_vs_floor_bag_near_feet() -> None:
+    """Worn/co-moving bag stays CARRIED; floor bag resting near feet is NOT CARRIED."""
+    sm = _make_sm(abandon_threshold_sec=5.0, static_confirm_sec=1.0, pixels_per_meter=50.0)
+
+    # 1. Stationary commuter wearing an elevated backpack (100% contained, upper torso):
+    # Must stay CARRIED forever (never becomes static or alerts).
+    commuter = Detection(
+        track_id=1, class_id=0, class_name="person", confidence=0.95,
+        bbox=(100.0, 100.0, 180.0, 300.0),
+    )
+    worn_backpack = Detection(
+        track_id=20, class_id=24, class_name="backpack", confidence=0.90,
+        bbox=(118.0, 135.0, 162.0, 210.0),
+    )
+    for t in range(0, 8):
+        snaps, events = sm.update([commuter, worn_backpack], timestamp=float(t))
+        assert not events
+        assert snaps[0].state == BagState.CARRIED
+        assert snaps[0].dwell_sec == pytest.approx(0.0)
+
+    # 2. Floor bag resting directly at commuter's feet (100% contained in person bbox,
+    # bottom aligned with feet y=300, stationary -> NOT elevated and NOT co-moving):
+    # Must NOT be misclassified as CARRIED -> becomes STATIC_ATTENDED, then alerts when owner leaves!
+    sm2 = _make_sm(abandon_threshold_sec=4.0, static_confirm_sec=1.0, pixels_per_meter=50.0)
+    floor_bag = Detection(
+        track_id=21, class_id=28, class_name="suitcase", confidence=0.90,
+        bbox=(120.0, 255.0, 160.0, 300.0),
+    )
+    for t in [0.0, 1.0, 2.0]:
+        snaps, events = sm2.update([commuter, floor_bag], timestamp=t)
+        assert not events
+        assert snaps[0].state != BagState.CARRIED
+    assert snaps[0].state == BagState.STATIC_ATTENDED
+
+    # Owner walks >5m away -> floor bag triggers Tier-2 alert!
+    far_commuter = Detection(
+        track_id=1, class_id=0, class_name="person", confidence=0.95,
+        bbox=(450.0, 100.0, 530.0, 300.0),
+    )
+    all_events: list[AbandonedLuggageEvent] = []
+    for t in [3.0, 4.0, 5.0, 6.0, 7.0]:
+        snaps, events = sm2.update([far_commuter, floor_bag], timestamp=t)
+        all_events.extend(events)
+    assert len(all_events) == 1
+    assert snaps[0].state == BagState.TIER_2_ABANDONED_ALERT
+
+
+def test_perspective_depth_curve_px_per_m_y() -> None:
+    """Verify online perspective depth curve px_per_m(y) fits depth accurately and ignores lying boxes."""
+    est = DistanceEstimator(
+        pixels_per_meter=45.0,
+        scale_mode="perspective",
+        person_height_m=1.70,
+        perspective_min_samples=6,
+    )
+    # Observe standing commuters across depth:
+    # Far (foot y=200, h=34px -> 20 px/m), Mid (y=325, h=85px -> 50 px/m), Near (y=450, h=136px -> 80 px/m)
+    samples: list[Detection] = []
+    for i in range(4):
+        samples.append(Detection(track_id=10 + i, class_id=0, class_name="person", confidence=0.9, bbox=(100.0, 166.0, 115.0, 200.0)))
+        samples.append(Detection(track_id=20 + i, class_id=0, class_name="person", confidence=0.9, bbox=(200.0, 240.0, 235.0, 325.0)))
+        samples.append(Detection(track_id=30 + i, class_id=0, class_name="person", confidence=0.9, bbox=(300.0, 314.0, 355.0, 450.0)))
+    # Add horizontal/lying outlier (w/h > 0.85) which must be filtered out
+    samples.append(Detection(track_id=99, class_id=0, class_name="person", confidence=0.9, bbox=(100.0, 420.0, 220.0, 450.0)))
+
+    est.observe_persons(samples)
+    assert est.has_perspective_curve is True
+    assert est.estimate_ppm(200.0) == pytest.approx(20.0, abs=1.0)
+    assert est.estimate_ppm(325.0) == pytest.approx(50.0, abs=1.0)
+    assert est.estimate_ppm(450.0) == pytest.approx(80.0, abs=1.0)
+
+    # 100 px at far depth (y=200, 20 px/m) = 5.0m; 400 px at near depth (y=450, 80 px/m) = 5.0m
+    assert est.distance_meters((100.0, 200.0), (200.0, 200.0)) == pytest.approx(5.0, abs=0.2)
+    assert est.distance_meters((100.0, 450.0), (500.0, 450.0)) == pytest.approx(5.0, abs=0.2)
+
+    est.reset_calibration()
+    assert est.has_perspective_curve is False
+
+
+def test_occlusion_ticks_when_occupied_and_clears_on_empty_floor_pickup() -> None:
+    """Confirmed occlusion keeps ticking countdown; empty floor immediately clears as PICKED_UP."""
+    # Case A: Floor patch stays occupied (bg_diff=0.22 >= 0.075) while YOLO drops the bag -> ticks & alerts!
+    sm_occ = _make_sm(abandon_threshold_sec=5.0, static_confirm_sec=1.0, occlusion_grace_sec=10.0)
+    for t in [0.0, 1.0]:
+        sm_occ.update([_bag(10, 100.0)], timestamp=t)
+    # t=2..3: visible unattended -> dwell=2.0s
+    for t in [2.0, 3.0]:
+        snaps, _ = sm_occ.update([_bag(10, 100.0)], timestamp=t)
+    assert snaps[0].dwell_sec == pytest.approx(2.0)
+
+    # t=4..6: bag occluded, floor patch still occupied (bg_diff=0.22) -> keeps ticking to 5.0s -> ALERT!
+    occ_events: list[AbandonedLuggageEvent] = []
+    for t in [4.0, 5.0, 6.0]:
+        snaps, events = sm_occ.update([], timestamp=t, bg_diff_fn=lambda _b: 0.22)
+        occ_events.extend(events)
+    assert len(occ_events) == 1
+    assert snaps[0].occluded is True
+    assert snaps[0].state == BagState.TIER_2_ABANDONED_ALERT
+
+    # Case B: Bag disappears and floor matches clean background (bg_diff=0.01 < 0.075) -> cleared after 3 frames!
+    sm_pick = _make_sm(abandon_threshold_sec=5.0, static_confirm_sec=1.0, occlusion_grace_sec=10.0)
+    for t in [0.0, 1.0, 2.0, 3.0]:
+        snaps, _ = sm_pick.update([_bag(10, 100.0)], timestamp=t)
+    assert snaps[0].state == BagState.UNATTENDED_COUNTDOWN
+
+    for t in [4.0, 5.0, 6.0]:
+        snaps, events = sm_pick.update([], timestamp=t, bg_diff_fn=lambda _b: 0.01)
+        assert not events
+    assert snaps == []  # Cleanly expired as PICKED_UP with zero false alarm!
+
+
+def test_dual_bg_frozen_static_mask_shadow_rejection_and_roi() -> None:
+    """Dual-BG freezes confirmed static masks, rejects soft shadows, and respects exclusion ROI."""
+    import cv2
+    from vision_engine.luggage.roi import LuggageROIManager
+
+    # 1. Frozen static mask: with slow_learning_rate=0.01, unfrozen MOG2 absorbs the object
+    # well before frame 150, while freeze_confirmed_static_masks=True keeps it locked indefinitely!
+    cfg_frozen = DualBGConfig(
+        fast_learning_rate=0.15,
+        slow_learning_rate=0.01,
+        min_static_frames=3,
+        min_area_px=150,
+        freeze_confirmed_static_masks=True,
+        shadow_filter_enabled=True,
+    )
+    cfg_unfrozen = cfg_frozen.model_copy(update={"freeze_confirmed_static_masks": False})
+
+    dual_bg_frozen = DualRateBackgroundSubtractor(cfg_frozen)
+    dual_bg_unfrozen = DualRateBackgroundSubtractor(cfg_unfrozen)
+    bg = np.full((240, 320, 3), 180, dtype=np.uint8)
+    for _ in range(15):
+        assert dual_bg_frozen.update(bg, []) == []
+        assert dual_bg_unfrozen.update(bg, []) == []
+
+    # Place a colored package (blue/brown) -> frozen stays visible at frame 150, unfrozen fades!
+    with_pkg = bg.copy()
+    with_pkg[90:140, 120:170] = (170, 80, 40)
+    last_frozen: list[Detection] = []
+    last_unfrozen: list[Detection] = []
+    for _ in range(150):
+        last_frozen = dual_bg_frozen.update(with_pkg, [])
+        last_unfrozen = dual_bg_unfrozen.update(with_pkg, [])
+    assert len(last_frozen) == 1
+    assert last_frozen[0].source == "dual_bg"
+    assert last_unfrozen == []
+
+    # Removing the package from the floor immediately clears detection on the frozen model
+    assert dual_bg_frozen.update(bg, []) == []
+
+    # 2. Soft cast shadow (0.65x darkening, zero chroma shift, heavily Gaussian-blurred edges): rejected!
+    dual_bg_sh = DualRateBackgroundSubtractor(cfg_frozen)
+    for _ in range(15):
+        dual_bg_sh.update(bg, [])
+    shadow_mask = np.zeros((240, 320), dtype=np.float32)
+    shadow_mask[90:140, 120:170] = 1.0
+    shadow_mask = cv2.GaussianBlur(shadow_mask, (31, 31), 9.0)
+    shadow_frame = (bg.astype(np.float32) * (1.0 - 0.35 * shadow_mask[:, :, None])).astype(np.uint8)
+    for _ in range(30):
+        sh_dets = dual_bg_sh.update(shadow_frame, [])
+        assert sh_dets == []
+
+    # 3. Exclusion ROI masks out static package placed in an excluded zone (e.g., bench/track)
+    roi = LuggageROIManager(
+        monitored_polygon=[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        exclusion_polygons=[[[100.0, 80.0], [190.0, 80.0], [190.0, 160.0], [100.0, 160.0]]],
+        ref_size=(320, 240),
+    )
+    dual_bg_roi = DualRateBackgroundSubtractor(cfg_frozen, roi_manager=roi)
+    for _ in range(15):
+        dual_bg_roi.update(bg, [])
+    for _ in range(30):
+        assert dual_bg_roi.update(with_pkg, []) == []
+
+    # 4. Removed-object ghost (textured object present from Frame 0 departs -> empty floor rejected!)
+    dual_bg_ghost = DualRateBackgroundSubtractor(cfg_frozen)
+    for _ in range(15):
+        dual_bg_ghost.update(with_pkg, [])
+    for _ in range(30):
+        assert dual_bg_ghost.update(bg, []) == []
+
+
+def test_pipeline_shared_persons_and_bag_detect_stride() -> None:
+    """Concurrent mode skips person detection, strides YOLO bags, and still ticks timers every frame."""
+    from vision_engine.luggage.pipeline import AbandonedLuggagePipeline
+
+    mock_model = MagicMock()
+    mock_result = MagicMock()
+    mock_boxes = MagicMock()
+    mock_boxes.__len__.return_value = 1
+    mock_boxes.xyxy.cpu.return_value.numpy.return_value = np.array([[85.0, 370.0, 115.0, 400.0]])
+    mock_boxes.cls.cpu.return_value.numpy.return_value = np.array([28])
+    mock_boxes.conf.cpu.return_value.numpy.return_value = np.array([0.88])
+    mock_boxes.id.cpu.return_value.numpy.return_value = np.array([10])
+    mock_result.boxes = mock_boxes
+    mock_model.track.return_value = [mock_result]
+
+    cfg = LuggagePipelineConfig()
+    cfg.detector.device = "cpu"
+    cfg.detector.half = False
+    cfg.distance.scale_mode = "fixed"
+    cfg.distance.pixels_per_meter = 50.0
+    cfg.state_machine.static_confirm_sec = 1.0
+    cfg.state_machine.abandon_threshold_sec = 3.0
+
+    with patch("vision_engine.luggage.detector_tracker.YOLO", return_value=mock_model):
+        pipe = AbandonedLuggagePipeline(cfg)
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        near_p = [_person(1, 150.0)]
+        far_p = [_person(1, 450.0)]
+
+        # 6 frames at stride=2 -> YOLO track called only on even frames (0, 2, 4) -> 3 calls total
+        all_events: list[AbandonedLuggageEvent] = []
+        for idx in range(6):
+            persons = near_p if idx <= 1 else far_p
+            res = pipe.process_frame(
+                frame,
+                timestamp=float(idx),
+                draw=False,
+                external_persons=persons,
+                run_bag_detector=(idx % 2 == 0),
+            )
+            if idx % 2 == 1:
+                assert res.inference_ms == pytest.approx(0.0)
+            all_events.extend(res.events)
+
+    assert mock_model.track.call_count == 3
+    for call in mock_model.track.call_args_list:
+        assert call.kwargs["classes"] == [24, 26, 28]
+    assert len(all_events) == 1
+    assert all_events[0].owner_id == 1
+
+
+def test_appearance_aware_reassociation_rejects_different_color_bag() -> None:
+    """Static re-association preserves countdown for matching color crop, rejects visually distinct bag."""
+    sm = _make_sm(abandon_threshold_sec=10.0, static_confirm_sec=1.0, pixels_per_meter=50.0)
+    frame_red = np.full((480, 640, 3), 180, dtype=np.uint8)
+    frame_red[370:400, 85:115] = (20, 20, 230)  # Bright red bag at x=100
+
+    # Become static & accumulate 3.0s unattended dwell
+    for t in [0.0, 1.0, 2.0, 3.0, 4.0]:
+        snaps, _ = sm.update([_bag(10, 100.0)], timestamp=t, frame=frame_red)
+    assert snaps[0].dwell_sec == pytest.approx(3.0)
+
+    # Frame 5: Different-colored blue bag appears 20px away (x=120) with new ID=88 -> MUST NOT inherit red bag!
+    frame_blue = np.full((480, 640, 3), 180, dtype=np.uint8)
+    frame_blue[370:400, 105:135] = (230, 20, 20)  # Bright blue bag
+    snaps, _ = sm.update([_bag(88, 120.0)], timestamp=5.0, frame=frame_blue)
+    blue_snap = next(s for s in snaps if s.bag_id == 88)
+    assert blue_snap.dwell_sec == pytest.approx(0.0)
+    assert blue_snap.state == BagState.MOVING
+
+    # Frame 6: Matching red bag reappears at x=102 with new ID=99 -> MUST inherit bag 10's 3.0s dwell!
+    frame_red2 = np.full((480, 640, 3), 180, dtype=np.uint8)
+    frame_red2[370:400, 87:117] = (20, 20, 230)
+    snaps, _ = sm.update([_bag(99, 102.0)], timestamp=6.0, frame=frame_red2)
+    red_snap = next(s for s in snaps if s.bag_id == 99)
+    assert red_snap.state == BagState.UNATTENDED_COUNTDOWN
+    assert red_snap.dwell_sec == pytest.approx(4.0)
+
+
 
 

@@ -257,6 +257,9 @@ def test_intrusion_engine_tier1_tier2_safe_and_ankle_fallback(tmp_path: Path) ->
         intrusion_dwell_sec=0.5,
         ankle_conf_threshold=0.25,
         alert_cooldown_sec=5.0,
+        breach_confirm_frames=0,
+        include_bbox_bottom_backup=False,
+        enable_hybrid_fall=False,
     )
     engine = TrackIntrusionEngine(fall_cfg, esc_cfg, predictor=mock_pred, camera_id="cam_t1")
 
@@ -519,3 +522,236 @@ def test_track_polygon_person_protected_refresh_and_warmup() -> None:
     mgr_warm.maybe_refresh(frame, timestamp=0.033)
     assert mgr_warm.refresh_count == 2
     assert mgr_warm.intersects_point(230.0, 300.0) is True
+
+
+def test_polygon_resolution_independent_scaling_and_make_valid() -> None:
+    """Verify normalized & ref_size scaling across resolutions, make_valid repair, and caution margin."""
+    cfg = TrackPolygonConfig(safety_margin_px=0.0, caution_margin_px=35.0)
+    mgr = TrackPolygonManager(cfg, seg_model=object())
+
+    # 1. Normalized [0..1] polygon scales identically across 640x480, 1280x720, 1920x1080
+    mgr.set_manual_polygon([[0.25, 0.50], [0.75, 0.50], [0.75, 0.90], [0.25, 0.90]])
+    for (w, h) in ((640, 480), (1280, 720), (1920, 1080)):
+        assert mgr.intersects_point(0.50 * w, 0.70 * h, frame_shape=(h, w)) is True
+        assert mgr.intersects_point(0.10 * w, 0.70 * h, frame_shape=(h, w)) is False
+
+    # 2. Pixel polygon with (ref_w, ref_h) rescales cleanly when frame dimensions change
+    mgr_ref = TrackPolygonManager(cfg, seg_model=object())
+    mgr_ref.set_manual_polygon(
+        [[200, 300], [600, 300], [600, 500], [200, 500]],
+        safety_margin_px=0.0,
+        ref_size=(800, 600),
+    )
+    assert mgr_ref.intersects_point(400, 400, frame_shape=(600, 800)) is True
+    # Scaled 2x to 1600x1200 -> region becomes [400..1200] x [600..1000]
+    assert mgr_ref.intersects_point(900, 800, frame_shape=(1200, 1600)) is True
+    assert mgr_ref.intersects_point(300, 400, frame_shape=(1200, 1600)) is False
+
+    # 3. Caution margin (35px) identifies EDGE_WARNING outside RedLine
+    assert mgr_ref.intersects_caution_point(380, 800, frame_shape=(1200, 1600)) is True
+    assert mgr_ref.intersects_caution_point(300, 800, frame_shape=(1200, 1600)) is False
+
+    # 4. Self-intersecting bowtie repaired cleanly via shapely.make_valid; <3 pts rejected
+    mgr_bow = TrackPolygonManager(cfg, seg_model=object())
+    repaired = mgr_bow.set_manual_polygon(
+        [[100, 100], [300, 300], [300, 100], [100, 300]],
+        safety_margin_px=0.0,
+        normalized=False,
+    )
+    assert repaired is not None and repaired.is_valid and repaired.area > 0.0
+    with pytest.raises(ValueError):
+        mgr_bow.set_manual_polygon([[10, 10], [20, 20]], normalized=False)
+
+
+def test_ankle_occluded_bottom_center_and_fast_trajectory_breach() -> None:
+    """Verify (0,0) occluded ankle fallback and LineString trajectory crossing breach."""
+    poly_mgr = TrackPolygonManager(
+        TrackPolygonConfig(safety_margin_px=0.0, caution_margin_px=35.0),
+        seg_model=object(),
+    )
+    poly_mgr.set_manual_polygon(
+        [[200, 250], [320, 250], [320, 460], [200, 460]],
+        safety_margin_px=0.0,
+        normalized=False,
+    )
+
+    mock_pred = MagicMock()
+    mock_pred.predict_batch.return_value = ([0.05], 0.5)
+    engine = TrackIntrusionEngine(
+        FallClassifierConfig(window_size=15, min_frames_for_inference=10),
+        EscalationConfig(
+            breach_confirm_frames=2,
+            breach_deep_px=20.0,
+            breach_clear_frames=5,
+            alert_cooldown_sec=5.0,
+            enable_hybrid_fall=True,
+        ),
+        predictor=mock_pred,
+        camera_id="cam_traj",
+    )
+
+    def _det(pid: int, cx: float, foot_y: float, zero_ankles: bool = False) -> PoseDetection:
+        sk = _make_standing_skeleton(cx, foot_y, conf=0.9)
+        if zero_ankles:
+            sk[15] = (0.0, 0.0, 0.0)
+            sk[16] = (0.0, 0.0, 0.0)
+        kps = [(float(sk[j, 0]), float(sk[j, 1]), float(sk[j, 2])) for j in range(17)]
+        return PoseDetection(
+            track_id=pid,
+            confidence=0.9,
+            bbox=(cx - 25.0, foot_y - 160.0, cx + 25.0, foot_y),
+            keypoints=kps,
+        )
+
+    # Frame 0: person 1 outside left (x=100) with occluded (0,0) ankles -> bottom-center fallback
+    snaps0, evs0, _, _ = engine.update([_det(1, 100.0, 400.0, zero_ankles=True)], poly_mgr, timestamp=0.0)
+    assert snaps0[0].foot_points == [(100.0, 400.0)]
+    assert snaps0[0].safety_state == "SAFE"
+    assert evs0 == []
+
+    # Frame 1: person 1 jumps straight across polygon [200..320] to x=420 -> trajectory segment catches it!
+    snaps1, evs1, _, _ = engine.update([_det(1, 420.0, 400.0, zero_ankles=True)], poly_mgr, timestamp=0.033)
+    assert snaps1[0].safety_state == "TRACK_INTRUSION"
+    assert snaps1[0].tier == AlertTier.TIER_1_CRITICAL
+    assert snaps1[0].trigger_interlock is True
+    assert len(evs1) == 1
+    assert evs1[0].alert_label == "TRACK_INTRUSION"
+
+
+def test_per_id_independent_cooldowns_and_breach_hysteresis() -> None:
+    """Verify person 2 fires immediately during person 1 cooldown and 5 clean frames clear breach."""
+    poly_mgr = TrackPolygonManager(
+        TrackPolygonConfig(safety_margin_px=0.0, caution_margin_px=35.0),
+        seg_model=object(),
+    )
+    poly_mgr.set_manual_polygon(
+        [[150, 200], [450, 200], [450, 460], [150, 460]],
+        safety_margin_px=0.0,
+        normalized=False,
+    )
+
+    mock_pred = MagicMock()
+    mock_pred.predict_batch.return_value = ([0.05], 0.5)
+    engine = TrackIntrusionEngine(
+        FallClassifierConfig(window_size=15, min_frames_for_inference=10),
+        EscalationConfig(
+            breach_confirm_frames=2,
+            breach_deep_px=20.0,
+            breach_clear_frames=5,
+            alert_cooldown_sec=10.0,
+            enable_hybrid_fall=True,
+        ),
+        predictor=mock_pred,
+        camera_id="cam_multi",
+    )
+
+    def _det(pid: int, cx: float, foot_y: float) -> PoseDetection:
+        sk = _make_standing_skeleton(cx, foot_y, conf=0.9)
+        kps = [(float(sk[j, 0]), float(sk[j, 1]), float(sk[j, 2])) for j in range(17)]
+        return PoseDetection(
+            track_id=pid,
+            confidence=0.9,
+            bbox=(cx - 25.0, foot_y - 160.0, cx + 25.0, foot_y),
+            keypoints=kps,
+        )
+
+    # Person 1 enters deep inside track (>20px) -> fires immediately at t=0.0
+    snaps, evs, _, _ = engine.update([_det(1, 300.0, 380.0)], poly_mgr, timestamp=0.0)
+    assert len(evs) == 1 and evs[0].person_id == 1
+
+    # Person 2 enters on next frame (t=0.1) while Person 1 is in 10s cooldown -> Person 2 fires immediately!
+    snaps, evs, _, _ = engine.update([_det(1, 300.0, 380.0), _det(2, 260.0, 380.0)], poly_mgr, timestamp=0.1)
+    assert len(evs) == 1 and evs[0].person_id == 2
+
+    # Move Person 1 outside for 4 frames -> still active breach; frame 5 clears to SAFE (or EDGE_WARNING)
+    for step in range(1, 5):
+        snaps, _, _, _ = engine.update([_det(1, 50.0, 380.0)], poly_mgr, timestamp=0.1 + step * 0.05)
+        assert snaps[0].safety_state == "TRACK_INTRUSION"
+    snaps_clear, _, _, _ = engine.update([_det(1, 50.0, 380.0)], poly_mgr, timestamp=0.1 + 5 * 0.05)
+    assert snaps_clear[0].safety_state == "SAFE"
+
+    # Caution edge band check: polygon right edge is 450, caution extends to 485 -> x=470 is EDGE_WARNING
+    snaps_edge, _, _, _ = engine.update([_det(3, 470.0, 380.0)], poly_mgr, timestamp=0.5)
+    assert snaps_edge[0].safety_state == "EDGE_WARNING"
+    assert snaps_edge[0].in_caution_zone is True
+
+
+def test_hybrid_fall_detection_real_fall_vs_brief_bend() -> None:
+    """Verify brief bend/squat does not alert while sustained real fall fires even without ST-GCN."""
+    poly_mgr = TrackPolygonManager(
+        TrackPolygonConfig(safety_margin_px=0.0, caution_margin_px=25.0),
+        seg_model=object(),
+    )
+    poly_mgr.set_manual_polygon(
+        [[400, 200], [620, 200], [620, 460], [400, 460]],
+        safety_margin_px=0.0,
+        normalized=False,
+    )
+
+    mock_pred = MagicMock()
+    mock_pred.predict_batch.return_value = ([0.15], 0.5)  # Intentionally low ST-GCN prob
+    engine = TrackIntrusionEngine(
+        FallClassifierConfig(window_size=15, min_frames_for_inference=5),
+        EscalationConfig(
+            enable_hybrid_fall=True,
+            breach_confirm_frames=2,
+            breach_deep_px=20.0,
+            alert_cooldown_sec=5.0,
+            platform_fall_pose_only_sec=0.9,
+            track_fall_confirm_frames=3,
+        ),
+        predictor=mock_pred,
+        camera_id="cam_fall",
+    )
+
+    def _stand(pid: int, cx: float, foot_y: float) -> PoseDetection:
+        sk = _make_standing_skeleton(cx, foot_y, height=160.0, conf=0.9)
+        kps = [(float(sk[j, 0]), float(sk[j, 1]), float(sk[j, 2])) for j in range(17)]
+        return PoseDetection(track_id=pid, confidence=0.9, bbox=(cx - 25.0, foot_y - 160.0, cx + 25.0, foot_y), keypoints=kps)
+
+    def _lie(pid: int, cx: float, ground_y: float, zero_shoulder: bool = False) -> PoseDetection:
+        sk = _make_lying_skeleton(cx, ground_y, length=155.0, conf=0.9)
+        if zero_shoulder:
+            sk[5] = (0.0, 0.0, 0.0)
+        kps = [(float(sk[j, 0]), float(sk[j, 1]), float(sk[j, 2])) for j in range(17)]
+        return PoseDetection(track_id=pid, confidence=0.9, bbox=(cx - 78.0, ground_y - 36.0, cx + 78.0, ground_y), keypoints=kps)
+
+    # 1. Build upright baseline h_ref (~160px) on platform (x=180)
+    t = 0.0
+    for _ in range(6):
+        engine.update([_stand(1, 180.0, 400.0)], poly_mgr, timestamp=t)
+        t += 0.1
+
+    # 2. Brief crouch/bend (~0.4s) then stand back up -> NO PLATFORM_FALL
+    for _ in range(4):
+        _, evs, _, _ = engine.update([_lie(1, 180.0, 400.0)], poly_mgr, timestamp=t)
+        assert evs == []
+        t += 0.1
+    _, evs, _, _ = engine.update([_stand(1, 180.0, 400.0)], poly_mgr, timestamp=t)
+    assert evs == []
+    t += 0.1
+
+    # 3. Sustained fall on platform >= 0.9s with low movement (and 1 missing (0,0) shoulder carried forward) -> PLATFORM_FALL (T2)
+    fired_platform_fall = False
+    for i in range(12):
+        snaps, evs, _, _ = engine.update([_lie(1, 180.0, 400.0, zero_shoulder=(i == 1))], poly_mgr, timestamp=t)
+        assert snaps[0].keypoints[5][0] > 1.0  # Missing (0,0) shoulder carried forward cleanly
+        if evs and evs[0].alert_label == "PLATFORM_FALL":
+            assert evs[0].tier == 2
+            assert evs[0].trigger_interlock is False
+            fired_platform_fall = True
+            break
+        t += 0.1
+    assert fired_platform_fall is True
+
+    # 4. Real fall inside RedLine (x=510) fires TRACK_FALL (Tier 1 + interlock) after 3 frames
+    track_fall_ev = None
+    for _ in range(4):
+        snaps, evs, _, _ = engine.update([_lie(2, 510.0, 400.0)], poly_mgr, timestamp=t)
+        if evs and evs[0].alert_label == "TRACK_FALL":
+            track_fall_ev = evs[0]
+            break
+        t += 0.1
+    assert track_fall_ev is not None
+    assert track_fall_ev.tier == 1
+    assert track_fall_ev.trigger_interlock is True

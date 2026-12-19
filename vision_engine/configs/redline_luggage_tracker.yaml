@@ -1,0 +1,18 @@
+# RedLine AI Fixed-CCTV Luggage Tracker Configuration (Fixed-Camera BoT-SORT)
+# Tuned for stationary/low-contrast luggage under lighting changes (7.7x higher recall than
+# appearance-gated ReID on dim static bags, with gmc_method: none & 90-frame occlusion buffer).
+
+tracker_type: botsort
+track_high_thresh: 0.20
+track_low_thresh: 0.10
+new_track_thresh: 0.25
+track_buffer: 90       # Survive ~3s of crowd occlusion @ 30 FPS (state machine extends to 12s)
+match_thresh: 0.80
+fuse_score: True
+
+gmc_method: none       # Fixed station CCTV camera (zero global motion compensation overhead)
+
+proximity_thresh: 0.5
+appearance_thresh: 0.8
+with_reid: False
+model: auto

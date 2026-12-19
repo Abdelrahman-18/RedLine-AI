@@ -17,8 +17,15 @@ import numpy as np
 import redis
 import torch
 
-from vision_engine.luggage.pipeline import AbandonedLuggagePipeline
-from vision_engine.luggage.schemas import AbandonedLuggageEvent, LuggagePipelineConfig
+from vision_engine.luggage.pipeline import (
+    AbandonedLuggagePipeline,
+    pose_detections_to_luggage_persons,
+)
+from vision_engine.luggage.schemas import (
+    BAG_CLASS_IDS,
+    AbandonedLuggageEvent,
+    LuggagePipelineConfig,
+)
 from vision_engine.track_safety.pipeline import TrackSafetyPipeline
 from vision_engine.track_safety.schemas import TrackIntrusionEvent, TrackSafetyConfig
 
@@ -73,7 +80,9 @@ def map_track_event_to_payload(
     event_time_iso: str | None = None,
 ) -> dict[str, Any]:
     """Convert Path A TrackIntrusionEvent into Stage 3 Redis/TimescaleDB alert payload."""
-    if ev.in_track_zone and ev.fall_probability >= 0.55:
+    if ev.alert_label in {"TRACK_INTRUSION", "TRACK_FALL", "PLATFORM_FALL"}:
+        mapped_type = ev.alert_label
+    elif ev.in_track_zone and ev.fall_probability >= 0.55:
         mapped_type = "TRACK_FALL"
     elif ev.in_track_zone:
         mapped_type = "TRACK_INTRUSION"
@@ -149,6 +158,7 @@ class UnifiedCameraRunner:
         snapshots_dir: Path | str = REPO_ROOT / "outputs" / "live_snapshots",
         track_config_path: Path | str = REPO_ROOT / "configs" / "track_safety_config.yaml",
         luggage_config_path: Path | str = REPO_ROOT / "configs" / "luggage_config.yaml",
+        bag_detect_stride: Optional[int] = None,
     ) -> None:
         if not enable_track_safety and not enable_luggage:
             raise ValueError("At least one of enable_track_safety or enable_luggage must be True.")
@@ -206,12 +216,25 @@ class UnifiedCameraRunner:
                     safety_margin_px=manual_polygon.get("safety_margin_px"),
                 )
 
+        self.bag_detect_stride: int = 1
         if self.enable_luggage:
             l_cfg = LuggagePipelineConfig.from_yaml(luggage_config_path)
             l_cfg.camera_id = self.camera_id
             if self.enable_track_safety:
+                # Concurrent mode: share PoseTracker persons & run YOLO on bag classes only.
+                l_cfg.detector.target_classes = sorted(BAG_CLASS_IDS)
                 l_cfg.visualizer.show_hud = False
                 l_cfg.visualizer.show_person_boxes = False
+                self.bag_detect_stride = max(
+                    1,
+                    int(
+                        bag_detect_stride
+                        if bag_detect_stride is not None
+                        else l_cfg.detector.bag_detect_stride
+                    ),
+                )
+            else:
+                self.bag_detect_stride = max(1, int(bag_detect_stride or 1))
             self.luggage_pipeline = AbandonedLuggagePipeline(l_cfg)
 
     def _resolve_capture_source(self) -> int | str:
@@ -466,6 +489,7 @@ class UnifiedCameraRunner:
                 track_events: list[TrackIntrusionEvent] = []
                 luggage_events: list[AbandonedLuggageEvent] = []
 
+                shared_persons = None
                 if self.track_pipeline is not None:
                     t_res = self.track_pipeline.process_frame(
                         frame,
@@ -478,12 +502,17 @@ class UnifiedCameraRunner:
                     stgcn_ms = t_res.stgcn_ms
                     active_persons = len(t_res.snapshots)
                     track_events = t_res.events
+                    if self.luggage_pipeline is not None:
+                        shared_persons = pose_detections_to_luggage_persons(t_res.pose_detections)
 
                 if self.luggage_pipeline is not None:
+                    run_bags = (local_frame_idx % self.bag_detect_stride) == 0
                     l_res = self.luggage_pipeline.process_frame(
                         frame,
                         timestamp=stream_ts,
                         draw=(canvas is None),
+                        external_persons=shared_persons,
+                        run_bag_detector=run_bags,
                     )
                     luggage_ms = l_res.total_ms
                     active_bags = len(l_res.snapshots)
@@ -491,6 +520,10 @@ class UnifiedCameraRunner:
                     if canvas is None:
                         canvas = l_res.annotated_frame
                     else:
+                        frame_shape = (int(frame.shape[0]), int(frame.shape[1]))
+                        mon_poly, ex_polys = self.luggage_pipeline.roi_manager.get_polygons(
+                            frame_shape
+                        )
                         canvas = self.luggage_pipeline.visualizer.draw(
                             frame=canvas,
                             detections=l_res.detections,
@@ -499,6 +532,8 @@ class UnifiedCameraRunner:
                             inference_ms=l_res.inference_ms,
                             avg_fps=self.luggage_pipeline.detector_tracker.avg_fps,
                             owner_proximity_radius_m=self.luggage_pipeline.config.state_machine.owner_proximity_radius_m,
+                            monitored_polygon=mon_poly,
+                            exclusion_polygons=ex_polys,
                         )
                         if active_persons == 0:
                             active_persons = sum(1 for d in l_res.detections if d.class_id == 0)

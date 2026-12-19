@@ -2,14 +2,14 @@
 # NOTE: Install PyTorch + Torchvision with CUDA 12.4 wheel index first:
 #   uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
 
-ultralytics>=8.4.0
+ultralytics>=8.4.231
 opencv-python>=4.9.0
 pydantic>=2.0.0
 pyyaml>=6.0
 numpy>=1.26.0
 scipy>=1.11.0
 shapely>=2.0.0
-lapx>=0.5.5
+lap>=0.5.12
 pip-system-certs>=5.0
 huggingface_hub>=0.25.0
 scikit-learn>=1.5.0

@@ -4,49 +4,84 @@ detector:
   model_path: "yolo26m.pt"        # Swappable with yolo26s.pt, yolo11m.pt, yolov8m.pt, or TensorRT .engine
   device: 0
   half: true
-  conf: 0.30
+  conf: 0.20
   iou: 0.45
-  imgsz: 640
-  target_classes: [0, 24, 26, 28] # person, backpack, handbag, suitcase
+  imgsz: 960
+  target_classes: [0, 24, 26, 28] # Standalone: person + bags; UnifiedCameraRunner overrides to [24, 26, 28]
+  bag_detect_stride: 2            # Concurrent mode: run YOLO bag detection every Nth frame while updating owners every frame
 
 tracker:
-  config: "botsort.yaml"          # Swappable with bytetrack.yaml
+  config: "vision_engine/configs/redline_luggage_tracker.yaml"
+  fallback_config: "vision_engine/configs/redline_botsort_fallback.yaml"
   persist: true
 
 dual_bg_hybrid:
   enable_dual_bg_hybrid: false    # Default OFF for clean zero-training baseline
   fast_learning_rate: 0.01
-  slow_learning_rate: 0.00005     # Very slow adaptation so static objects persist >30s
+  slow_learning_rate: 0.00005     # Very slow adaptation; frozen inside confirmed static blobs
   history: 500
   var_threshold: 25.0
   min_area_px: 400
-  max_area_px: 45000
+  max_area_px: 15000              # Cap at realistic luggage footprint (rejects crowd/door/vehicle blobs)
+  max_area_ratio: 0.06            # Reject blobs exceeding 6% of total frame area
   min_static_frames: 45
+  max_miss_frames: 20             # Flicker immunity when unoccluded (pauses decay while person overlaps)
   iou_dedup_threshold: 0.25
   illumination_spike_ratio: 0.25  # Suppress & fast-adapt if >25% of pixels change at once
   illumination_adapt_frames: 60   # ~2.0s fast adaptation window @ 30 FPS
   person_overlap_threshold: 0.35  # Suppress static blobs overlapping active YOLO person boxes
+  freeze_confirmed_static_masks: true
+  max_frozen_blobs: 4
+  shadow_filter_enabled: true
+  shadow_min_chroma_diff: 8.0
+  shadow_min_edge_ratio: 0.04
+  ghost_filter_enabled: true      # Reject removed-object ghosts (when Frame-0 people/vehicles leave)
+  ghost_min_curr_edge_ratio: 0.85
+  monitored_roi_polygon: null     # Optional platform/concourse ROI polygon (normalized [0..1] or pixel coords)
+  exclusion_polygons: []          # Optional exclusion zones (tracks, benches, escalators, kiosks)
+  roi_ref_size: null
 
 distance:
   homography_path: null           # Optional per-camera JSON with 3x3 homography matrix
-  pixels_per_meter: 45.0          # Fallback scale factor for uncalibrated ABODA clips
-  scale_mode: "fixed"             # "fixed" or "person_height" (uses owner bbox height / person_height_m)
+  pixels_per_meter: 45.0          # Fallback scale factor when no homography or persons observed yet
+  scale_mode: "perspective"       # "perspective" (auto px_per_m(y) depth curve), "person_height", or "fixed"
   person_height_m: 1.70           # Assumed average standing person height in meters
+  perspective_min_samples: 8
+  perspective_max_samples: 300
+  perspective_min_ppm: 10.0
+  perspective_max_ppm: 350.0
 
 state_machine:
   owner_bind_radius_m: 3.5        # Max ground-plane distance to bind a new bag to a person
-  owner_bind_confirm_sec: 0.0     # Minimum visible seconds before binding (0.0 = immediate when within radius)
+  owner_bind_confirm_sec: 0.0     # Minimum visible seconds before provisional binding
   max_drift_px: 15.0              # Rolling centroid displacement threshold for STATIC classification
   static_confirm_sec: 2.0         # Seconds below max_drift_px before marking bag STATIC
   owner_proximity_radius_m: 5.0   # 5.0m owner-proximity pause rule
   abandon_threshold_sec: 30.0     # Unattended dwell time before TIER_2_ABANDONED_ALERT
-  occlusion_grace_sec: 5.0        # Retain static bag state/timer during temporary occlusion
+  occlusion_grace_sec: 12.0       # Retain static bag state/timer during crowd occlusion
   reassoc_max_dist_px: 55.0       # Spatial re-association radius if tracker reassigns static bag ID
+  reassoc_min_iou: 0.15           # Minimum IoU required for static bag re-association
+  reassoc_min_hist_corr: 0.35     # Minimum HSV histogram correlation when frame crops are available
   max_track_lost_sec: 10.0        # Expire non-static lost tracks after this interval
   duplicate_alert_radius_px: 65.0 # Spatial radius suppressing duplicate alerts on fragmented IDs
   duplicate_alert_cooldown_sec: 45.0 # Cooldown window for spatial duplicate-alert suppression
+  enable_carried_state: true      # Safe CARRIED check: >=65% containment AND (elevated OR co-moving)
+  carried_containment_threshold: 0.65
+  carried_elevated_y_ratio: 0.78
+  carried_floor_clearance_ratio: 0.08
+  carried_comove_min_px: 4.0
+  carried_comove_cos_min: 0.50
+  carried_comove_speed_ratio_max: 2.5
+  enable_comove_owner_binding: true
+  owner_rebind_interact_sec: 1.5
+  enable_floor_pickup_check: true
+  pickup_bg_diff_threshold: 0.075
+  pickup_confirm_frames: 3
+  tick_during_confirmed_occlusion: true
 
 visualizer:
   show_person_boxes: true
   show_tether_line: true
   show_hud: true
+  show_roi: true
+  debug_overlay: false
